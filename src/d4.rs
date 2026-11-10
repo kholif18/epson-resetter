@@ -1,0 +1,122 @@
+//! D4 packet framing — the Epson service-tool transport.
+//!
+//! Evidence: static analysis of `apdadrv.dll` (sha256
+//! f2277c9f1f477a6bd06b4645bd818e241ce8352395b4d67bab87583aaebd36fd),
+//! class `CApdadrv`, methods `ADD4Negotiation`, `ADD4SetCommPacketSize`,
+//! `ADD4SendAndReceiveCtrlCh`, `ADD4Close{Ctrl,Data}Channel`.
+//!
+//! Wire format (control packets):
+//!
+//! ```text
+//! 00 00 00 <len> <type=01> <seq> <cmd> [payload]
+//! ```
+//!
+//! * `len`   – total packet length including this byte position
+//! * `seq`   – sequence byte; a valid ACK echoes `req[6] + 0x80` at `resp[6]`
+//! * status byte `{0, 1, 2, 4}` accepted by the original driver, others error
+//! * channels: control = `0x02`, data = `0x40`
+
+pub const EPSON_VID: u16 = 0x04b8;
+
+pub const CHANNEL_CTRL: u8 = 0x02;
+pub const CHANNEL_DATA: u8 = 0x40;
+
+/// 27-byte negotiation packet extracted verbatim from `ADD4Negotiation`
+/// (apdadrv.dll @0x10001690): `00 00 00 1B 01 40` + "EJL 1284.4\n@EJL\n@EJL\n".
+pub const NEGOTIATION_PACKET: [u8; 27] = [
+    0x00, 0x00, 0x00, 0x1b, 0x01, 0x40, 0x45, 0x4a, 0x4c, 0x20, 0x31, 0x32, 0x38, 0x34, 0x2e, 0x34,
+    0x0a, 0x40, 0x45, 0x4a, 0x4c, 0x0a, 0x40, 0x45, 0x4a, 0x4c, 0x0a,
+];
+
+/// 8-byte session-control packet extracted verbatim from the D4 session open
+/// (apdadrv.dll @0x100017a0): `00 00 00 08 01 00 00 10`.
+pub const SESSION_CTRL_PACKET: [u8; 8] = [0x00, 0x00, 0x00, 0x08, 0x01, 0x00, 0x00, 0x10];
+
+/// Status bytes the original driver accepts (jump table @0x10001878).
+pub fn status_ok(status: u8) -> bool {
+    matches!(status, 0x00 | 0x01 | 0x02 | 0x04)
+}
+
+/// Build a 7-byte-header D4 control packet.
+///
+/// `cmd` and `payload` correspond to the fields observed in the 10-byte
+/// channel-close packet `00 00 00 0A 01 00 02 <ch> <ch> <ch>` (apdadrv.dll
+/// @0x10001b20): header `00 00 00 LEN TYPE SEQ CMD` + payload.
+pub fn build_packet(seq: u8, cmd: u8, payload: &[u8]) -> Vec<u8> {
+    let total: u8 = (7 + payload.len()).min(0xff) as u8;
+    let mut p = Vec::with_capacity(7 + payload.len());
+    p.extend_from_slice(&[0x00, 0x00, 0x00, total, 0x01, seq, cmd]);
+    p.extend_from_slice(payload);
+    p
+}
+
+/// 10-byte channel-close packet (`cmd = 0x02`, payload = channel id × 3).
+pub fn close_channel_packet(ch: u8) -> Vec<u8> {
+    build_packet(0x00, 0x02, &[ch, ch, ch])
+}
+
+/// ACK rule observed at apdadrv.dll @0x10001620:
+/// `request[6] - response[6] == 0x80` (mod 256) → success.
+pub fn ack_matches(request: &[u8], response: &[u8]) -> bool {
+    request.len() > 6 && response.len() > 6 && request[6].wrapping_sub(response[6]) == 0x80
+}
+
+pub fn hexdump(data: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in data.chunks(16) {
+        out.push_str("  ");
+        for b in chunk {
+            out.push_str(&format!("{:02x} ", b));
+        }
+        let pad = 16 - chunk.len();
+        for _ in 0..pad {
+            out.push_str("   ");
+        }
+        out.push_str(" |");
+        for &b in chunk {
+            out.push(if (0x20..0x7f).contains(&b) {
+                b as char
+            } else {
+                '.'
+            });
+        }
+        out.push_str("|\n");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negotiation_packet_is_27_bytes_and_fixed() {
+        assert_eq!(NEGOTIATION_PACKET.len(), 27);
+        assert_eq!(
+            &NEGOTIATION_PACKET[..7],
+            &[0x00, 0x00, 0x00, 0x1b, 0x01, 0x40, 0x45]
+        );
+        assert_eq!(&NEGOTIATION_PACKET[6..17], b"EJL 1284.4\n");
+    }
+
+    #[test]
+    fn close_packet_matches_extracted_layout() {
+        assert_eq!(
+            close_channel_packet(CHANNEL_CTRL),
+            vec![0x00, 0x00, 0x00, 0x0a, 0x01, 0x00, 0x02, 0x02, 0x02, 0x02]
+        );
+        assert_eq!(
+            close_channel_packet(CHANNEL_DATA),
+            vec![0x00, 0x00, 0x00, 0x0a, 0x01, 0x00, 0x02, 0x40, 0x40, 0x40]
+        );
+    }
+
+    #[test]
+    fn ack_rule() {
+        let req = build_packet(0x01, 0x10, &[]);
+        let mut resp = req.clone();
+        resp[6] = req[6].wrapping_add(0x80);
+        assert!(ack_matches(&req, &resp));
+        assert!(!ack_matches(&req, &req));
+    }
+}

@@ -1,0 +1,36 @@
+[package]
+name = "epson-resetter"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.76"
+description = "Epson L3110 / L1210 waste ink pad resetter and maintenance tool for GNU/Linux (CLI + GUI)"
+license = "MIT"
+
+[lib]
+name = "epson_resetter"
+path = "src/lib.rs"
+
+[[bin]]
+name = "epson-resetter"
+path = "src/main.rs"
+
+[[bin]]
+name = "epson-resetter-gui"
+path = "src/gui.rs"
+required-features = ["gui"]
+
+[dependencies]
+rusb = "0.9"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+eframe = { version = "0.29", optional = true }
+
+[features]
+default = []
+gui = ["dep:eframe"]
+# Bundel libusb ke dalam binary agar bisa disalin ke distro Linux lain tanpa instalasi.
+vendored-usb = ["rusb/vendored"]
+
+[profile.release]
+lto = true
+strip = true
