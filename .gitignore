@@ -1,2 +1,10 @@
 /target/
 .opencode/
+
+# makepkg build tree (PKGBUILD lives in aur/; srcdir is aur/src)
+/aur/src/
+/aur/pkg/
+
+# generated source tarball + built packages
+/aur/*.tar.gz
+/aur/*.pkg.tar.*

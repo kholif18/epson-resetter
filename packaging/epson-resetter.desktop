@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Epson Resetter
+Name[id]=Epson Resetter
+GenericName=Waste Ink Pad Resetter
+GenericName[id]=Pengatur Reset Tinta Limbah
+Comment=Reset waste ink pad counter and maintenance for Epson L-series printers
+Comment[id]=Reset counter waste ink pad dan perawatan printer Epson seri L
+Exec=epson-resetter-gui
+Icon=printer
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=epson;printer;reset;waste ink;counter;L3110;L1210;
+Keywords[id]=epson;printer;reset;tinta limbah;counter;L3110;L1210;
+StartupNotify=true

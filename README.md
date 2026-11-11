@@ -74,6 +74,21 @@ sudo cp target/release/epson-resetter target/release/epson-resetter-gui /usr/loc
 Jalankan GUI: `epson-resetter-gui` (atau dari launcher). GUI menguji
 framing yang sama dengan CLI; opsi identik tersedia di panel kiri.
 
+**Launcher desktop (opsional):** file desktop disediakan di
+`packaging/epson-resetter.desktop`. Untuk memunculkannya di menu aplikasi:
+
+```bash
+# per-user (tanpa sudo)
+mkdir -p ~/.local/share/applications
+cp packaging/epson-resetter.desktop ~/.local/share/applications/
+
+# atau system-wide
+sudo cp packaging/epson-resetter.desktop /usr/share/applications/
+```
+
+Launcher menjalankan `epson-resetter-gui` dan memakai ikon `printer`
+bawaan tema.
+
 ### Portabel — satu file untuk distro Linux lain
 
 `--features vendored-usb` membundel libusb ke dalam binary (terverifikasi:

@@ -1,0 +1,5 @@
+# udev rule for Epson printers (vendor 04b8).
+# Grants the "lp" group rw access to USB printer endpoints used by
+# epson-resetter (libusb / usblp transports). Reload with:
+#   sudo udevadm control --reload && sudo udevadm trigger
+SUBSYSTEM=="usb", ATTRS{idVendor}=="04b8", MODE="0660", GROUP="lp"
