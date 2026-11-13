@@ -114,6 +114,10 @@ fn parse_usb_addr(spec: &str) -> Result<(u8, u8)> {
 fn run() -> Result<()> {
     let cli = Cli::parse();
 
+    // Validasi format --usb lebih awal sebelum operasi lain (mis. seleksi model
+    // dari product string) supaya format yang salah langsung dilaporkan.
+    let usb_addr = cli.usb.as_deref().map(parse_usb_addr).transpose()?;
+
     match cli.command {
         Command::List => {
             let mut log = |s: String| println!("{s}");
@@ -124,7 +128,7 @@ fn run() -> Result<()> {
             let mut t = transport::open_transport(
                 cli.transport.into(),
                 cli.device.as_ref(),
-                cli.usb.as_deref().map(parse_usb_addr).transpose()?,
+                usb_addr,
             )?;
             t.write_timeout(&bytes, 5000)?;
             println!("terkirim {} byte.", bytes.len());
@@ -152,7 +156,7 @@ fn run() -> Result<()> {
     let mut t = transport::open_transport(
         cli.transport.into(),
         cli.device.as_ref(),
-        cli.usb.as_deref().map(parse_usb_addr).transpose()?,
+        usb_addr,
     )?;
     println!("Transport : {}", t.name());
     let mut log = |s: String| println!("{s}");
