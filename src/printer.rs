@@ -7,6 +7,27 @@ use crate::escpr;
 use crate::profiles::ModelProfile;
 use crate::transport::{read_packet, Transport};
 
+/// Jumlah percobaan wake + query sebelum give up.
+const MAX_RETRIES: usize = 3;
+/// Delay awal antar percobaan (ms), dikalikan 2 setiap retry.
+const BASE_RETRY_DELAY_MS: u64 = 500;
+
+/// Bangunkan printer sleep dengan sekuens `ESC @` (init) berulang.
+/// Beberapa printer Epson (terutama L1210/L3110 keluarga) masuk mode sleep
+/// setelah idle dan butuh init berulang sebelum merespons perintah status.
+fn wake_printer(t: &mut dyn Transport, log: Logger) -> Result<()> {
+    for i in 0..3 {
+        let _ = t.write_timeout(escpr::INIT, 1000);
+        log(format!(">> wake ESC @ ({}/3)", i + 1));
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    // Kirim ENTER_REMOTE sekali setelah init berulang (mirip AdjProg).
+    let _ = t.write_timeout(escpr::ENTER_REMOTE, 1000);
+    log(">> wake ESC ( R REMOTE1".into());
+    std::thread::sleep(Duration::from_millis(500));
+    Ok(())
+}
+
 const IO_TIMEOUT_MS: u64 = 5000;
 
 /// Log sink untuk CLI (stdout) maupun GUI (panel log).
@@ -374,26 +395,50 @@ pub fn run_raw_session(
     verbose: bool,
     log: Logger,
 ) -> Result<Vec<u8>> {
-    enter_remote(t)?;
-    let frame = frame_for(profile, op);
-    if verbose {
-        log(format!(">> frame ESC/P-R:\n{}", d4::hexdump(&frame)));
-    }
-    t.write_timeout(&frame, IO_TIMEOUT_MS)?;
-    std::thread::sleep(Duration::from_millis(500));
-    let mut buf = [0u8; 4096];
-    let mut got = Vec::new();
-    // Kumpulkan semua yang dikirim printer dalam jendela respons.
-    loop {
-        match t.read_timeout(&mut buf, 1500) {
-            Ok(0) => break,
-            Ok(n) => got.extend_from_slice(&buf[..n]),
-            Err(e) => return Err(e),
+    let mut delay_ms = BASE_RETRY_DELAY_MS;
+    for attempt in 1..=MAX_RETRIES {
+        if attempt > 1 {
+            log(format!("--- Retry {}/{} (delay {} ms) ---", attempt, MAX_RETRIES, delay_ms));
+            let _ = wake_printer(t, log);
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            delay_ms *= 2;
         }
+
+        enter_remote(t)?;
+        let frame = frame_for(profile, op);
+        if verbose {
+            log(format!(">> frame ESC/P-R:\n{}", d4::hexdump(&frame)));
+        }
+        t.write_timeout(&frame, IO_TIMEOUT_MS)?;
+        std::thread::sleep(Duration::from_millis(500));
+        let mut buf = [0u8; 4096];
+        let mut got = Vec::new();
+        // Kumpulkan semua yang dikirim printer dalam jendela respons.
+        loop {
+            match t.read_timeout(&mut buf, 1500) {
+                Ok(0) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e) => return Err(e),
+            }
+        }
+        dump_response(log, "respons printer", &got);
+        let _ = t.write_timeout(escpr::INIT, IO_TIMEOUT_MS);
+
+        if op == Op::Status && got.len() < 8 && attempt < MAX_RETRIES {
+            log(format!(
+                "peringatan: respons status {} byte (butuh ≥8), coba wake ulang...",
+                got.len()
+            ));
+            continue;
+        }
+
+        return Ok(got);
     }
-    dump_response(log, "respons printer", &got);
-    let _ = t.write_timeout(escpr::INIT, IO_TIMEOUT_MS);
-    Ok(got)
+    bail!(
+        "respons status kosong setelah {} percobaan — printer mungkin dalam deep sleep; \
+         bangunkan fisik (tekan tombol / buka tutup scanner) lalu coba lagi",
+        MAX_RETRIES
+    )
 }
 
 /// Pertukaran terframing D4 (jalur adjustment program).
@@ -405,19 +450,51 @@ pub fn run_d4_session(
     verbose: bool,
     log: Logger,
 ) -> Result<Vec<u8>> {
-    let mut s = D4Session::open(t, verbose, log)?;
-    let frame = frame_for(profile, op);
-    if verbose {
-        (s.log)(format!(
-            ">> frame ESC/P-R (di dalam D4):\n{}",
-            d4::hexdump(&frame)
-        ));
+    let mut delay_ms = BASE_RETRY_DELAY_MS;
+    for attempt in 1..=MAX_RETRIES {
+        if attempt > 1 {
+            log(format!("--- Retry {}/{} (delay {} ms) ---", attempt, MAX_RETRIES, delay_ms));
+            let _ = wake_printer(t, log);
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            delay_ms *= 2;
+        }
+
+        let mut s = match D4Session::open(t, verbose, log) {
+            Ok(s) => s,
+            Err(e) if attempt < MAX_RETRIES => {
+                log(format!("peringatan: negosiasi D4 gagal ({e:#}), coba wake ulang..."));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+
+        let frame = frame_for(profile, op);
+        if verbose {
+            (s.log)(format!(
+                ">> frame ESC/P-R (di dalam D4):\n{}",
+                d4::hexdump(&frame)
+            ));
+        }
+        s.send_data(&frame)?;
+        let resp = s.recv_data().unwrap_or_default();
+        dump_response(s.log, "respons printer (data channel)", &resp);
+        s.close();
+
+        if op == Op::Status && resp.len() < 8 && attempt < MAX_RETRIES {
+            (s.log)(format!(
+                "peringatan: respons status {} byte (butuh ≥8), coba wake ulang...",
+                resp.len()
+            ));
+            continue;
+        }
+
+        return Ok(resp);
     }
-    s.send_data(&frame)?;
-    let resp = s.recv_data().unwrap_or_default();
-    dump_response(s.log, "respons printer (data channel)", &resp);
-    s.close();
-    Ok(resp)
+    bail!(
+        "respons status kosong setelah {} percobaan — printer mungkin dalam deep sleep; \
+         bangunkan fisik (tekan tombol / buka tutup scanner) lalu coba lagi",
+        MAX_RETRIES
+    )
 }
 
 /// Laporan deteksi perangkat untuk CLI dan GUI.
