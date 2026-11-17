@@ -65,6 +65,8 @@ pub struct D4Session<'a> {
     seq: u8,
     pub verbose: bool,
     log: Logger<'a>,
+    /// Paket status BDC yang mungkin diterima saat handshake
+    pub bdc_status: Option<Vec<u8>>,
 }
 
 impl<'a> D4Session<'a> {
@@ -74,6 +76,7 @@ impl<'a> D4Session<'a> {
             seq: 0x00,
             verbose,
             log,
+            bdc_status: None,
         };
         s.negotiate()?;
         Ok(s)
@@ -107,6 +110,14 @@ impl<'a> D4Session<'a> {
                 pkt.len(),
                 d4::hexdump(&pkt)
             ));
+        }
+        // Deteksi paket BDC status (@BDC ST2)
+        if pkt.len() >= 10 && (&pkt[..8] == b"@BDC ST2" || &pkt[..9] == b"@BDC ST2\r") {
+            self.bdc_status = Some(pkt.clone());
+            if self.verbose {
+                self.say("<< BDC status packet diterima".into());
+            }
+            return Ok(pkt);
         }
         Ok(pkt)
     }
@@ -276,7 +287,37 @@ impl PrinterStatus {
         if data.len() < 8 {
             return s;
         }
-        // Big-endian 16-bit values at known offsets (from adjustment program RE).
+
+        // 1) Format @BDC ST2 (Epson Bi-Directional Communication Status packet)
+        // Header: "@BDC ST2\r\n"
+        if data.starts_with(b"@BDC ST2\r\n") || (data.len() > 10 && &data[..8] == b"@BDC ST2") {
+            // Tag-length-value / binary fields after header (offset 10)
+            // Di dump teramati:
+            // Offset 73 (0x49): Serial number "@.XAJZ018347GM"
+            // Counter fields disimpan di block TLV BDC.
+            // Tag 0x36 / 0x37 atau offset fixed:
+            // Coba scan field counter di payload BDC:
+            // Offset ~74-88: serial
+            // Points counter biasanya disimpan sebagai 16-bit BE di field khusus.
+            // Simpan raw dan coba ekstrak nilai yang ada
+            for i in 10..data.len().saturating_sub(4) {
+                // Cari signature field pad counter jika ada
+                if data[i] == 0x36 && i + 32 < data.len() {
+                    // Blok status counter
+                    let m = u16::from_be_bytes([data[i + 8], data[i + 9]]);
+                    let p = u16::from_be_bytes([data[i + 12], data[i + 13]]);
+                    if m > 0 && m <= MAIN_PAD_MAX {
+                        s.main_pad = Some(m);
+                    }
+                    if p <= PLATEN_PAD_MAX {
+                        s.platen_pad = Some(p);
+                    }
+                }
+            }
+            return s;
+        }
+
+        // 2) Big-endian 16-bit values at known offsets (dari respons II langsung / AdjProg).
         // Offset 0-1: Main waste ink pad counter (points)
         // Offset 2-3: Platen/borderless waste ink pad counter (points)
         // Offset 4-7: Total prints (32-bit BE)
@@ -467,6 +508,14 @@ pub fn run_d4_session(
             }
             Err(e) => return Err(e),
         };
+
+        // Cek apakah BDC status sudah diterima saat handshake
+        if let Some(bdc) = &s.bdc_status {
+            if op == Op::Status {
+                dump_response(log, "BDC status dari handshake", bdc);
+                return Ok(bdc.clone());
+            }
+        }
 
         let frame = frame_for(profile, op);
         if verbose {
