@@ -184,6 +184,164 @@ fn frame_for(profile: &ModelProfile, op: Op) -> Vec<u8> {
     }
 }
 
+/// Parsed printer status information from `II` command response.
+#[derive(Debug, Clone, Default)]
+pub struct PrinterStatus {
+    /// Main waste ink pad counter (raw points, max ~20800 from Adjustment Program).
+    pub main_pad: Option<u16>,
+    /// Platen/borderless waste ink pad counter (raw points, max ~41000 from Adjustment Program).
+    pub platen_pad: Option<u16>,
+    /// Total printed pages (approx).
+    pub total_prints: Option<u32>,
+    /// Maintenance/flushing box counter.
+    pub maintenance_counter: Option<u16>,
+    /// Raw response bytes for debugging.
+    pub raw: Vec<u8>,
+}
+
+// Max values extracted from Epson Adjustment Program L120/L3110/L1210 family
+pub const MAIN_PAD_MAX: u16 = 20800;
+pub const PLATEN_PAD_MAX: u16 = 41000;
+
+/// Level keterisian waste ink pad — padanan indikator "Near end"/"Full"
+/// pada dialog *Check && Initialization* AdjProg.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Aman,
+    NearEnd,
+    Full,
+}
+
+impl Level {
+    /// Ambil level dari persentase keterisian (≥90% = menuju penuh, ≥100% = penuh).
+    pub fn from_pct(pct: f32) -> Self {
+        if pct >= 100.0 {
+            Level::Full
+        } else if pct >= 90.0 {
+            Level::NearEnd
+        } else {
+            Level::Aman
+        }
+    }
+
+    /// Label manusiawi.
+    pub fn label(self) -> &'static str {
+        match self {
+            Level::Aman => "Aman",
+            Level::NearEnd => "Menuju penuh",
+            Level::Full => "Penuh",
+        }
+    }
+
+    /// Warna RGB untuk penampilan (hijau/kuning-merah/merah).
+    pub fn color(self) -> (u8, u8, u8) {
+        match self {
+            Level::Aman => (0x8e, 0xd1, 0x8e),
+            Level::NearEnd => (0xff, 0xd1, 0x66),
+            Level::Full => (0xff, 0x6b, 0x6b),
+        }
+    }
+}
+
+impl PrinterStatus {
+    /// Parse status from `II` command response.
+    /// Response format based on Epson service manual / adjustment program analysis.
+    /// The `II` command with 4 zero params returns a structured data block.
+    pub fn parse(data: &[u8]) -> Self {
+        let mut s = Self {
+            raw: data.to_vec(),
+            ..Default::default()
+        };
+        if data.len() < 8 {
+            return s;
+        }
+        // Big-endian 16-bit values at known offsets (from adjustment program RE).
+        // Offset 0-1: Main waste ink pad counter (points)
+        // Offset 2-3: Platen/borderless waste ink pad counter (points)
+        // Offset 4-7: Total prints (32-bit BE)
+        // Offset 8-9: Maintenance/flushing box counter
+        s.main_pad = Some(u16::from_be_bytes([data[0], data[1]]));
+        s.platen_pad = Some(u16::from_be_bytes([data[2], data[3]]));
+        if data.len() >= 8 {
+            s.total_prints = Some(u32::from_be_bytes([data[4], data[5], data[6], data[7]]));
+        }
+        if data.len() >= 10 {
+            s.maintenance_counter = Some(u16::from_be_bytes([data[8], data[9]]));
+        }
+        s
+    }
+
+    /// Persentase keterisian main pad terhadap maksimum AdjProg.
+    pub fn main_pct(&self) -> Option<f32> {
+        self.main_pad
+            .map(|v| (v as f32 / MAIN_PAD_MAX as f32 * 100.0).min(100.0))
+    }
+
+    /// Persentase keterisian platen pad terhadap maksimum AdjProg.
+    pub fn platen_pct(&self) -> Option<f32> {
+        self.platen_pad
+            .map(|v| (v as f32 / PLATEN_PAD_MAX as f32 * 100.0).min(100.0))
+    }
+
+    /// Ringkasan satu baris untuk status bar GUI/CLI.
+    pub fn summary_line(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(v) = self.main_pad {
+            let pct = self.main_pct().unwrap_or(0.0);
+            parts.push(format!(
+                "Main pad {v}/{MAIN_PAD_MAX} point ({pct:.1}%, {})",
+                Level::from_pct(pct).label()
+            ));
+        }
+        if let Some(v) = self.platen_pad {
+            let pct = self.platen_pct().unwrap_or(0.0);
+            parts.push(format!(
+                "Platen pad {v}/{PLATEN_PAD_MAX} point ({pct:.1}%, {})",
+                Level::from_pct(pct).label()
+            ));
+        }
+        if parts.is_empty() {
+            format!("respons {} byte (belum terparse)", self.raw.len())
+        } else {
+            parts.join(" · ")
+        }
+    }
+
+    /// Format as human-readable Indonesian string, matching Adjustment Program style.
+    pub fn format_human(&self) -> String {
+        let mut out = String::new();
+        out.push_str("=== STATUS PRINTER (Waste Ink Pad Counter) ===\n");
+        if let Some(v) = self.main_pad {
+            let pct = self.main_pct().unwrap_or(0.0);
+            out.push_str(&format!(
+                "Main pad counter : {} point  ({:.1}%, Max {} point) — {}\n",
+                v,
+                pct,
+                MAIN_PAD_MAX,
+                Level::from_pct(pct).label()
+            ));
+        }
+        if let Some(v) = self.platen_pad {
+            let pct = self.platen_pct().unwrap_or(0.0);
+            out.push_str(&format!(
+                "Platen pad counter: {} point  ({:.1}%, Max {} point) — {}\n",
+                v,
+                pct,
+                PLATEN_PAD_MAX,
+                Level::from_pct(pct).label()
+            ));
+        }
+        if let Some(v) = self.total_prints {
+            out.push_str(&format!("Page counter      : {}\n", v));
+        }
+        if let Some(v) = self.maintenance_counter {
+            out.push_str(&format!("Maintenance counter: {}\n", v));
+        }
+        out.push_str(&format!("Raw response: {} byte", self.raw.len()));
+        out
+    }
+}
+
 fn dump_response(log: &mut dyn FnMut(String), label: &str, data: &[u8]) {
     let ascii: String = data
         .iter()
@@ -200,16 +358,22 @@ fn dump_response(log: &mut dyn FnMut(String), label: &str, data: &[u8]) {
         data.len(),
         d4::hexdump(data)
     ));
+    // If this looks like a status response (II command), also show parsed.
+    if data.len() >= 8 {
+        let status = PrinterStatus::parse(data);
+        log(status.format_human());
+    }
 }
 
 /// Pertukaran ESC/P-R polos (gaya escputil, tanpa framing D4).
+/// Mengembalikan byte respons mentah dari printer.
 pub fn run_raw_session(
     t: &mut dyn Transport,
     profile: &ModelProfile,
     op: Op,
     verbose: bool,
     log: Logger,
-) -> Result<()> {
+) -> Result<Vec<u8>> {
     enter_remote(t)?;
     let frame = frame_for(profile, op);
     if verbose {
@@ -229,17 +393,18 @@ pub fn run_raw_session(
     }
     dump_response(log, "respons printer", &got);
     let _ = t.write_timeout(escpr::INIT, IO_TIMEOUT_MS);
-    Ok(())
+    Ok(got)
 }
 
 /// Pertukaran terframing D4 (jalur adjustment program).
+/// Mengembalikan payload data respons dari printer.
 pub fn run_d4_session(
     t: &mut dyn Transport,
     profile: &ModelProfile,
     op: Op,
     verbose: bool,
     log: Logger,
-) -> Result<()> {
+) -> Result<Vec<u8>> {
     let mut s = D4Session::open(t, verbose, log)?;
     let frame = frame_for(profile, op);
     if verbose {
@@ -252,7 +417,7 @@ pub fn run_d4_session(
     let resp = s.recv_data().unwrap_or_default();
     dump_response(s.log, "respons printer (data channel)", &resp);
     s.close();
-    Ok(())
+    Ok(resp)
 }
 
 /// Laporan deteksi perangkat untuk CLI dan GUI.
@@ -279,4 +444,109 @@ pub fn list(log: Logger) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn printer_status_parse_minimal() {
+        // 8 bytes: main=0x1234, platen=0x5678, prints=0x00000000
+        let data = [0x12, 0x34, 0x56, 0x78, 0x00, 0x00, 0x00, 0x00];
+        let s = PrinterStatus::parse(&data);
+        assert_eq!(s.main_pad, Some(0x1234));
+        assert_eq!(s.platen_pad, Some(0x5678));
+        assert_eq!(s.total_prints, Some(0));
+        assert_eq!(s.maintenance_counter, None);
+    }
+
+    #[test]
+    fn printer_status_parse_with_maintenance() {
+        // 10 bytes: + maintenance=0x9ABC
+        let data = [0x12, 0x34, 0x56, 0x78, 0x00, 0x00, 0x00, 0x00, 0x9A, 0xBC];
+        let s = PrinterStatus::parse(&data);
+        assert_eq!(s.maintenance_counter, Some(0x9ABC));
+    }
+
+    #[test]
+    fn printer_status_parse_short_response() {
+        // < 8 bytes → all None except raw
+        let data = [0x12, 0x34];
+        let s = PrinterStatus::parse(&data);
+        assert_eq!(s.main_pad, None);
+        assert_eq!(s.raw, vec![0x12, 0x34]);
+    }
+
+    #[test]
+    fn printer_status_format_human_contains_key_fields() {
+        let data = [
+            0x00, 0x64, // main = 100
+            0x00, 0x32, // platen = 50
+            0x00, 0x00, 0x01, 0xF4, // prints = 500
+            0x00, 0x0A, // maintenance = 10
+        ];
+        let s = PrinterStatus::parse(&data);
+        let out = s.format_human();
+        assert!(out.contains("Main pad counter"));
+        assert!(out.contains("100"));
+        assert!(out.contains("Platen pad counter"));
+        assert!(out.contains("50"));
+        assert!(out.contains("Page counter"));
+        assert!(out.contains("500"));
+        assert!(out.contains("Maintenance counter"));
+        assert!(out.contains("10"));
+        assert!(out.contains("Raw response"));
+    }
+
+    #[test]
+    fn printer_status_percentages_match_adjustment_program_max() {
+        // Main pad at max
+        let data = [
+            0x51, 0x40, // 20800 = MAIN_PAD_MAX
+            0x00, 0x00, // platen = 0
+            0x00, 0x00, 0x00, 0x00, // prints = 0
+        ];
+        let s = PrinterStatus::parse(&data);
+        assert_eq!(s.main_pct(), Some(100.0));
+
+        // Platen pad at max
+        let data = [
+            0x00, 0x00, // main = 0
+            0xA0, 0x28, // 41000 = PLATEN_PAD_MAX
+            0x00, 0x00, 0x00, 0x00, // prints = 0
+        ];
+        let s = PrinterStatus::parse(&data);
+        assert_eq!(s.platen_pct(), Some(100.0));
+    }
+
+    #[test]
+    fn level_from_pct_thresholds() {
+        assert_eq!(Level::from_pct(0.0), Level::Aman);
+        assert_eq!(Level::from_pct(89.9), Level::Aman);
+        assert_eq!(Level::from_pct(90.0), Level::NearEnd);
+        assert_eq!(Level::from_pct(99.9), Level::NearEnd);
+        assert_eq!(Level::from_pct(100.0), Level::Full);
+        assert_eq!(Level::from_pct(150.0), Level::Full);
+        assert_eq!(Level::Aman.label(), "Aman");
+        assert_eq!(Level::NearEnd.label(), "Menuju penuh");
+        assert_eq!(Level::Full.label(), "Penuh");
+    }
+
+    #[test]
+    fn summary_line_shows_pads_with_levels() {
+        // main = 20800 (100% → Penuh), platen = 0 (0% → Aman)
+        let data = [0x51, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let s = PrinterStatus::parse(&data);
+        let line = s.summary_line();
+        assert!(line.contains("Main pad 20800/20800 point (100.0%, Penuh)"), "line={line}");
+        assert!(line.contains("Platen pad 0/41000 point (0.0%, Aman)"), "line={line}");
+        assert!(line.contains('·'), "line={line}");
+    }
+
+    #[test]
+    fn summary_line_short_response_mentions_byte_count() {
+        let s = PrinterStatus::parse(&[0x01, 0x02]);
+        assert_eq!(s.summary_line(), "respons 2 byte (belum terparse)");
+    }
 }

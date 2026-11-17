@@ -20,8 +20,12 @@ Dua binary:
 
 - **`epson-resetter`** — CLI
 - **`epson-resetter-gui`** — antarmuka grafis (egui/eframe), padanan AdjProg:
-  pilih model/transport/sesi, tombol Deteksi/Status/Cleaning/Reset (dengan
-  konfirmasi), dry-run checkbox, dan panel log hexdump.
+  langkah berurutan **(1) Deteksi Printer → (2) Cek Status Counter →
+  (3) Reset** (dengan konfirmasi). Deteksi mengisi otomatis dropdown
+  *Printer*, transport, device (`usb bus:addr` / `/dev/usb/lpN`) dan model
+  dari string produk USB. Hasil status tampil sebagai kartu
+  *Waste Ink Pad Counter* gaya AdjProg (poin, max 20800/41000, progress bar,
+  level Aman/Menuju penuh/Penuh) plus panel log hexdump.
 
 CLI:
 

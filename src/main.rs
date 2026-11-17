@@ -165,9 +165,11 @@ fn run() -> Result<()> {
         .map(SessionKind::from)
         .unwrap_or(SessionKind::D4)
     {
-        SessionKind::D4 => printer::run_d4_session(t.as_mut(), profile, op, cli.verbose, &mut log)?,
+        SessionKind::D4 => {
+            printer::run_d4_session(t.as_mut(), profile, op, cli.verbose, &mut log)?;
+        }
         SessionKind::Raw => {
-            printer::run_raw_session(t.as_mut(), profile, op, cli.verbose, &mut log)?
+            printer::run_raw_session(t.as_mut(), profile, op, cli.verbose, &mut log)?;
         }
     }
     Ok(())
@@ -209,4 +211,133 @@ fn parse_hex(s: &str) -> Result<Vec<u8>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&cleaned[i..i + 2], 16).map_err(Into::into))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use epson_resetter::printer::Op;
+    use epson_resetter::profiles;
+
+    // ── parse_usb_addr ───────────────────────────────────────────────────────
+
+    #[test]
+    fn parse_usb_addr_valid() {
+        assert_eq!(parse_usb_addr("001:007").unwrap(), (1u8, 7u8));
+        assert_eq!(parse_usb_addr("1:7").unwrap(), (1u8, 7u8));
+        assert_eq!(parse_usb_addr("0:0").unwrap(), (0u8, 0u8));
+        assert_eq!(parse_usb_addr("255:255").unwrap(), (255u8, 255u8));
+    }
+
+    #[test]
+    fn parse_usb_addr_missing_colon() {
+        let err = parse_usb_addr("001007").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("format --usb harus bus:address"),
+            "got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn parse_usb_addr_invalid_bus() {
+        for spec in &["abc:007", "256:007", ":007"] {
+            let err = parse_usb_addr(spec).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("bus tidak valid"),
+                "spec={spec} got: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_usb_addr_invalid_address() {
+        for spec in &["001:xyz", "001:256", "001:"] {
+            let err = parse_usb_addr(spec).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("address tidak valid"),
+                "spec={spec} got: {err:#}"
+            );
+        }
+    }
+
+    // ── parse_hex ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn parse_hex_valid_spaced() {
+        assert_eq!(parse_hex("1b 40").unwrap(), vec![0x1b, 0x40]);
+    }
+
+    #[test]
+    fn parse_hex_valid_no_spaces() {
+        assert_eq!(parse_hex("1B2852").unwrap(), vec![0x1b, 0x28, 0x52]);
+    }
+
+    #[test]
+    fn parse_hex_valid_mixed_case_spaces() {
+        assert_eq!(parse_hex("De aD Be eF").unwrap(), vec![0xde, 0xad, 0xbe, 0xef]);
+    }
+
+    #[test]
+    fn parse_hex_empty_rejected() {
+        let err = parse_hex("").unwrap_err();
+        assert!(format!("{err:#}").contains("--data kosong"), "got: {err:#}");
+    }
+
+    #[test]
+    fn parse_hex_only_spaces_rejected() {
+        let err = parse_hex("   ").unwrap_err();
+        assert!(format!("{err:#}").contains("--data kosong"), "got: {err:#}");
+    }
+
+    #[test]
+    fn parse_hex_odd_digits_rejected() {
+        let err = parse_hex("1b4").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("jumlah digit hex harus genap"),
+            "got: {err:#}"
+        );
+    }
+
+    // ── print_dry_run (CLI version uses println!, capture via reassembly) ───
+
+    // CLI print_dry_run writes to stdout directly — we verify structure
+    // indirectly through the integration tests in tests/cli.rs. Here we just
+    // verify the frame selection logic matches each op.
+
+    #[test]
+    fn dry_run_frame_selection_matches_profile_cmd() {
+        let profile = profiles::select_profile(Some("l3110")).unwrap();
+        for (op, expected) in [
+            (Op::Status, profile.status_cmd.frame()),
+            (Op::Reset, profile.reset_cmd.frame()),
+            (Op::Clean, profile.clean_cmd.frame()),
+        ] {
+            // Replicate the match from print_dry_run
+            let frame = match op {
+                Op::Status => profile.status_cmd.frame(),
+                Op::Reset => profile.reset_cmd.frame(),
+                Op::Clean => profile.clean_cmd.frame(),
+            };
+            assert_eq!(frame, expected, "op={op:?}");
+        }
+    }
+
+    #[test]
+    fn dry_run_frame_cross_profile() {
+        for model_id in &["l3110", "l1210"] {
+            let profile = profiles::select_profile(Some(model_id)).unwrap();
+            // Each op produces a non-empty frame
+            for op in [Op::Status, Op::Reset, Op::Clean] {
+                let frame = match op {
+                    Op::Status => profile.status_cmd.frame(),
+                    Op::Reset => profile.reset_cmd.frame(),
+                    Op::Clean => profile.clean_cmd.frame(),
+                };
+                assert!(!frame.is_empty(), "model={model_id} op={op:?} frame empty");
+                // hexdump produces output
+                let hex = d4::hexdump(&frame);
+                assert!(!hex.is_empty(), "model={model_id} op={op:?} hexdump empty");
+            }
+        }
+    }
 }

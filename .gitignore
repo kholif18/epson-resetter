@@ -1,5 +1,6 @@
 /target/
 .opencode/
+examples/
 
 # makepkg build tree (PKGBUILD lives in aur/; srcdir is aur/src)
 /aur/src/
