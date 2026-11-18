@@ -61,6 +61,64 @@ pub fn ack_matches(request: &[u8], response: &[u8]) -> bool {
     request.len() > 6 && response.len() > 6 && request[6].wrapping_sub(response[6]) == 0x80
 }
 
+/// 17-byte open-channel packet (apdadrv.dll @0x10001900):
+/// `00 00 00 11 01 00 01 CH CH W1HI W1LO W2HI W2LO 00 00 00 00`
+pub fn open_channel_packet(ch: u8, w1: u16, w2: u16) -> Vec<u8> {
+    build_packet(
+        0x00,
+        0x01,
+        &[
+            ch,
+            ch,
+            (w1 >> 8) as u8,
+            (w1 & 0xff) as u8,
+            (w2 >> 8) as u8,
+            (w2 & 0xff) as u8,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+        ],
+    )
+}
+
+/// CMD 0x03 packet (apdadrv.dll @0x10001be0): `00 00 00 0B 01 00 03 CH CH WHI WLO`
+pub fn cmd03_packet(ch: u8, word: u16) -> Vec<u8> {
+    build_packet(0x00, 0x03, &[ch, ch, (word >> 8) as u8, (word & 0xff) as u8])
+}
+
+/// CMD 0x04 packet (apdadrv.dll @0x10001ce0):
+/// `00 00 00 0D 01 00 04 CH CH FF FF WHI WLO`
+pub fn cmd04_packet(ch: u8, word: u16) -> Vec<u8> {
+    build_packet(
+        0x00,
+        0x04,
+        &[
+            ch,
+            ch,
+            0xff,
+            0xff,
+            (word >> 8) as u8,
+            (word & 0xff) as u8,
+        ],
+    )
+}
+
+/// Data-channel frame per @0x100013f0: 6-byte header + payload.
+pub fn data_frame(ch: u8, payload: &[u8]) -> Vec<u8> {
+    let total = (payload.len() + 6) as u16;
+    let mut v = vec![
+        ch,
+        ch,
+        (total >> 8) as u8,
+        (total & 0xff) as u8,
+        0x00,
+        0x00,
+    ];
+    v.extend_from_slice(payload);
+    v
+}
+
 pub fn hexdump(data: &[u8]) -> String {
     let mut out = String::new();
     for chunk in data.chunks(16) {

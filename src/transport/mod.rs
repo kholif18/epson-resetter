@@ -90,8 +90,13 @@ pub fn scan_usblp_nodes() -> Vec<UsbLpInfo> {
         let product = read("product").unwrap_or_default();
         let manufacturer = read("manufacturer").unwrap_or_default();
         if vid.eq_ignore_ascii_case("04b8") {
+            let dev_node = if PathBuf::from(format!("/dev/usb/{}", name)).exists() {
+                PathBuf::from(format!("/dev/usb/{}", name))
+            } else {
+                PathBuf::from(format!("/dev/{}", name))
+            };
             out.push(UsbLpInfo {
-                node: PathBuf::from(format!("/dev/{}", name)),
+                node: dev_node,
                 vid,
                 pid,
                 product,

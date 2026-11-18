@@ -482,6 +482,35 @@ pub fn run_raw_session(
     )
 }
 
+/// Cek status khusus untuk printer yang mengembalikan stream @BDC ST2 (seperti L3110).
+pub fn query_bdc_status(t: &mut dyn Transport, log: Logger) -> Result<PrinterStatus> {
+    // 1) Kirim negosiasi EJL untuk memicu semburan @BDC ST2 dari printer
+    t.write_timeout(&d4::NEGOTIATION_PACKET, IO_TIMEOUT_MS)?;
+    let mut buf = vec![0u8; 4096];
+    let start = std::time::Instant::now();
+    let mut all_data = Vec::new();
+
+    while start.elapsed() < Duration::from_millis(3000) {
+        match t.read_timeout(&mut buf, 800) {
+            Ok(0) => continue,
+            Ok(n) => {
+                all_data.extend_from_slice(&buf[..n]);
+                if all_data.len() >= 100 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    if all_data.is_empty() {
+        bail!("respons printer kosong");
+    }
+
+    dump_response(log, "respons printer (BDC stream)", &all_data);
+    Ok(PrinterStatus::parse(&all_data))
+}
+
 /// Pertukaran terframing D4 (jalur adjustment program).
 /// Mengembalikan payload data respons dari printer.
 pub fn run_d4_session(
@@ -498,6 +527,16 @@ pub fn run_d4_session(
             let _ = wake_printer(t, log);
             std::thread::sleep(Duration::from_millis(delay_ms));
             delay_ms *= 2;
+        }
+
+        // Coba query BDC status langsung untuk operasi Status
+        // L3110/L3210 sering mengembalikan @BDC ST2 langsung setelah negosiasi EJL
+        if op == Op::Status {
+            // Cek apakah printer merespons BDC stream
+            if let Ok(bdc_status) = query_bdc_status(t, log) {
+                dump_response(log, "BDC status (fallback)", &bdc_status.raw);
+                return Ok(bdc_status.raw);
+            }
         }
 
         let mut s = match D4Session::open(t, verbose, log) {
@@ -517,6 +556,14 @@ pub fn run_d4_session(
             }
         }
 
+        // ===== Buka channel kontrol (0x02) =====
+        let open_ctrl = d4::open_channel_packet(d4::CHANNEL_CTRL, 0x100, 0x100);
+        s.tx(&open_ctrl)?;
+        let resp = s.rx()?;
+        if verbose { s.say(format!("<< open ctrl resp:\n{}", d4::hexdump(&resp))); }
+        if resp.len() < 8 || !d4::status_ok(resp[7]) {
+            bail!("open ctrl channel gagal: status={:#04x}", resp.get(7).copied().unwrap_or(0));
+        }
         let frame = frame_for(profile, op);
         if verbose {
             (s.log)(format!(
