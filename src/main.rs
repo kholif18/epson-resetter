@@ -88,6 +88,12 @@ enum Command {
     Reset,
     /// Head cleaning.
     Clean,
+    /// Nozzle check pattern print.
+    NozzleCheck,
+    /// Print head alignment (auto).
+    AlignAuto,
+    /// Print head alignment (manual pattern).
+    AlignManual,
     /// Kirim byte hex mentah, mis. --data "1b 40" (mode debug).
     Raw {
         #[arg(short, long)]
@@ -142,6 +148,9 @@ fn run() -> Result<()> {
         Command::Status => Op::Status,
         Command::Reset => Op::Reset,
         Command::Clean => Op::Clean,
+        Command::NozzleCheck => Op::NozzleCheck,
+        Command::AlignAuto => Op::HeadAlignAuto,
+        Command::AlignManual => Op::HeadAlignManual,
         _ => unreachable!(),
     };
 
@@ -180,6 +189,9 @@ fn print_dry_run(profile: &profiles::ModelProfile, op: Op) {
         Op::Status => profile.status_cmd.frame(),
         Op::Reset => profile.reset_cmd.frame(),
         Op::Clean => profile.clean_cmd.frame(),
+        Op::NozzleCheck => epson_resetter::escpr::NOZZLE_CHECK.to_vec(),
+        Op::HeadAlignAuto => epson_resetter::escpr::head_alignment_auto(),
+        Op::HeadAlignManual => epson_resetter::escpr::head_alignment_manual(),
     };
     println!("Transport : (dry-run — tidak ada data terkirim)");
     println!(
@@ -311,12 +323,18 @@ mod tests {
             (Op::Status, profile.status_cmd.frame()),
             (Op::Reset, profile.reset_cmd.frame()),
             (Op::Clean, profile.clean_cmd.frame()),
+            (Op::NozzleCheck, epson_resetter::escpr::NOZZLE_CHECK.to_vec()),
+            (Op::HeadAlignAuto, epson_resetter::escpr::head_alignment_auto()),
+            (Op::HeadAlignManual, epson_resetter::escpr::head_alignment_manual()),
         ] {
             // Replicate the match from print_dry_run
             let frame = match op {
                 Op::Status => profile.status_cmd.frame(),
                 Op::Reset => profile.reset_cmd.frame(),
                 Op::Clean => profile.clean_cmd.frame(),
+                Op::NozzleCheck => epson_resetter::escpr::NOZZLE_CHECK.to_vec(),
+                Op::HeadAlignAuto => epson_resetter::escpr::head_alignment_auto(),
+                Op::HeadAlignManual => epson_resetter::escpr::head_alignment_manual(),
             };
             assert_eq!(frame, expected, "op={op:?}");
         }
@@ -327,11 +345,21 @@ mod tests {
         for model_id in &["l3110", "l1210"] {
             let profile = profiles::select_profile(Some(model_id)).unwrap();
             // Each op produces a non-empty frame
-            for op in [Op::Status, Op::Reset, Op::Clean] {
+            for op in [
+                Op::Status,
+                Op::Reset,
+                Op::Clean,
+                Op::NozzleCheck,
+                Op::HeadAlignAuto,
+                Op::HeadAlignManual,
+            ] {
                 let frame = match op {
                     Op::Status => profile.status_cmd.frame(),
                     Op::Reset => profile.reset_cmd.frame(),
                     Op::Clean => profile.clean_cmd.frame(),
+                    Op::NozzleCheck => epson_resetter::escpr::NOZZLE_CHECK.to_vec(),
+                    Op::HeadAlignAuto => epson_resetter::escpr::head_alignment_auto(),
+                    Op::HeadAlignManual => epson_resetter::escpr::head_alignment_manual(),
                 };
                 assert!(!frame.is_empty(), "model={model_id} op={op:?} frame empty");
                 // hexdump produces output

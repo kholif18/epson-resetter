@@ -46,6 +46,9 @@ pub enum Op {
     Status,
     Reset,
     Clean,
+    NozzleCheck,
+    HeadAlignAuto,
+    HeadAlignManual,
 }
 
 impl std::fmt::Display for Op {
@@ -54,6 +57,9 @@ impl std::fmt::Display for Op {
             Op::Status => write!(f, "Status"),
             Op::Reset => write!(f, "Reset Counter"),
             Op::Clean => write!(f, "Head Cleaning"),
+            Op::NozzleCheck => write!(f, "Nozzle Check"),
+            Op::HeadAlignAuto => write!(f, "Head Alignment (Auto)"),
+            Op::HeadAlignManual => write!(f, "Head Alignment (Manual)"),
         }
     }
 }
@@ -213,6 +219,9 @@ fn frame_for(profile: &ModelProfile, op: Op) -> Vec<u8> {
         Op::Status => profile.status_cmd.frame(),
         Op::Reset => profile.reset_cmd.frame(),
         Op::Clean => profile.clean_cmd.frame(),
+        Op::NozzleCheck => escpr::NOZZLE_CHECK.to_vec(),
+        Op::HeadAlignAuto => escpr::head_alignment_auto(),
+        Op::HeadAlignManual => escpr::head_alignment_manual(),
     }
 }
 

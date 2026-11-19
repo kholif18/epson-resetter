@@ -55,6 +55,8 @@ struct App {
     /// Printer terdeteksi + indeks terpilih (0 = auto/perangkat pertama).
     detected: Vec<DetectedPrinter>,
     detected_idx: usize,
+    /// Dialog pop-up instruksi power cycle setelah reset berhasil (gaya Windows).
+    show_power_cycle_dialog: bool,
 }
 
 impl App {
@@ -82,6 +84,7 @@ impl App {
             status_info: None,
             detected: Vec::new(),
             detected_idx: 0,
+            show_power_cycle_dialog: false,
         }
     }
 
@@ -117,6 +120,8 @@ impl App {
                 self.status_info = None;
                 self.status_line =
                     "✓ Counter direset — jalankan 'Cek Status Counter' untuk verifikasi.".into();
+                // Tampilkan dialog power cycle (gaya Windows AdjProg).
+                self.show_power_cycle_dialog = true;
                 // Kembalikan state konfirmasi & seleksi ke kondisi awal.
                 self.confirm_reset = false;
                 self.main_sel = true;
@@ -610,6 +615,9 @@ fn print_dry_run(log: &mut dyn FnMut(String), profile: &profiles::ModelProfile, 
         Op::Status => profile.status_cmd.frame(),
         Op::Reset => profile.reset_cmd.frame(),
         Op::Clean => profile.clean_cmd.frame(),
+        Op::NozzleCheck => epson_resetter::escpr::NOZZLE_CHECK.to_vec(),
+        Op::HeadAlignAuto => epson_resetter::escpr::head_alignment_auto(),
+        Op::HeadAlignManual => epson_resetter::escpr::head_alignment_manual(),
     };
     log(format!(
         "Transport : (dry-run — tidak ada data terkirim)\nPaket negosiasi D4 ({} byte):\n{}",
@@ -702,12 +710,40 @@ impl eframe::App for App {
                     .add_enabled(!self.busy, egui::Button::new("Head Cleaning"))
                     .clicked()
                 {
-                    self.confirm_reset = false;
-                    self.run_op(Op::Clean);
-                }
+self.confirm_reset = false;
+                self.run_op(Op::Clean);
+            }
 
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("3. Reset Waste Ink Counter…"))
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("Nozzle Check"))
+                .on_hover_text("Cetak pola nozzle check (ESC ( p)")
+                .clicked()
+            {
+                self.run_op(Op::NozzleCheck);
+            }
+
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("Head Alignment (Auto)"))
+                .on_hover_text("Perataan kepala cetak otomatis (ESC ( c auto)")
+                .clicked()
+            {
+                self.run_op(Op::HeadAlignAuto);
+            }
+
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("Head Alignment (Manual)"))
+                .on_hover_text("Perataan kepala cetak manual - cetak pola & pilih (ESC ( c manual)")
+                .clicked()
+            {
+                self.run_op(Op::HeadAlignManual);
+            }
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("3. Reset Waste Ink Counter…"))
                     .on_hover_text(
                         "Perintah EI — konfirmasi tampil pada kartu di sebelah kanan",
                     )
@@ -904,6 +940,55 @@ impl eframe::App for App {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
         });
+
+        // Dialog modal Power Cycle (gaya Windows AdjProg) — tampil setelah reset berhasil.
+        if self.show_power_cycle_dialog {
+            egui::Window::new("Reset Selesai — Power Cycle Diperlukan")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new("✓ Waste ink pad counter berhasil direset.")
+                            .size(16.0)
+                            .color(egui::Color32::from_rgb(0x8e, 0xd1, 0x8e))
+                            .strong(),
+                    );
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new("⚠ LANGKAH WAJIB — Mirip Adjustment Program Windows:")
+                            .size(14.0)
+                            .color(egui::Color32::from_rgb(0xff, 0xd1, 0x66))
+                            .strong(),
+                    );
+                    ui.add_space(6.0);
+                    ui.label("1. Matikan printer lewat tombol Power (tunggu 5–10 detik hingga LED padam).");
+                    ui.add_space(4.0);
+                    ui.label("2. Nyalakan lagi printer lewat tombol Power.");
+                    ui.add_space(4.0);
+                    ui.label("3. Tunggu LED hijau stabil (printer siap).");
+                    ui.add_space(4.0);
+                    ui.label("4. Klik «Cek Status Counter» di kartu kanan untuk verifikasi counter = 0.");
+                    ui.add_space(16.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new("Saya Sudah Power Cycle → Cek Status"))
+                            .clicked()
+                        {
+                            self.show_power_cycle_dialog = false;
+                            self.run_op(Op::Status);
+                        }
+                        if ui.add(egui::Button::new("Tutup")).clicked() {
+                            self.show_power_cycle_dialog = false;
+                        }
+                    });
+                    ui.add_space(10.0);
+                });
+        }
     }
 }
 
@@ -1075,13 +1160,23 @@ mod tests {
     fn print_dry_run_cross_profile_frame_matches() {
         for model_id in &["l3110", "l1210"] {
             let profile = profiles::select_profile(Some(model_id)).unwrap();
-            for op in [Op::Status, Op::Reset, Op::Clean] {
+            for op in [
+                Op::Status,
+                Op::Reset,
+                Op::Clean,
+                Op::NozzleCheck,
+                Op::HeadAlignAuto,
+                Op::HeadAlignManual,
+            ] {
                 let logs = dry_run_logs(profile, op);
                 let text = joined(&logs);
                 let frame = match op {
                     Op::Status => profile.status_cmd.frame(),
-                    Op::Reset  => profile.reset_cmd.frame(),
-                    Op::Clean  => profile.clean_cmd.frame(),
+                    Op::Reset => profile.reset_cmd.frame(),
+                    Op::Clean => profile.clean_cmd.frame(),
+                    Op::NozzleCheck => epson_resetter::escpr::NOZZLE_CHECK.to_vec(),
+                    Op::HeadAlignAuto => epson_resetter::escpr::head_alignment_auto(),
+                    Op::HeadAlignManual => epson_resetter::escpr::head_alignment_manual(),
                 };
                 let expected = epson_resetter::d4::hexdump(&frame);
                 assert!(

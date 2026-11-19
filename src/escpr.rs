@@ -9,3 +9,20 @@ pub const INIT: &[u8] = &[0x1b, 0x40]; // ESC @ — initialize
 pub const ENTER_REMOTE: &[u8] = &[
     0x1b, b'(', b'R', 0x08, 0x00, 0x00, b'R', b'E', b'M', b'O', b'T', b'E', b'1',
 ];
+
+/// `ESC ( p 04 00 00 00` — Nozzle Check Pattern (auto).
+pub const NOZZLE_CHECK: &[u8] = &[
+    0x1b, b'(', b'p', 0x04, 0x00, 0x00, 0x00,
+];
+
+/// `ESC ( c` — Print Head Alignment (sub-commands via payload).
+/// Payload format: [length_lsb, length_msb, 0x00, sub_cmd, ...params]
+pub fn head_alignment_auto() -> Vec<u8> {
+    // ESC ( c 06 00 00 01 00 00 00 00  (auto alignment)
+    vec![0x1b, b'(', b'c', 0x06, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]
+}
+
+pub fn head_alignment_manual() -> Vec<u8> {
+    // ESC ( c 06 00 00 02 00 00 00 00  (manual alignment)
+    vec![0x1b, b'(', b'c', 0x06, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00]
+}
