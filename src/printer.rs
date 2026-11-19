@@ -194,6 +194,14 @@ impl<'a> D4Session<'a> {
         Ok(())
     }
 
+    /// Kirim perintah ESC/P-R remote (II, EI, CL, dll) via control channel (0x02).
+    /// Menggunakan format paket kontrol D4 dengan cmd=0x10 (execute remote command).
+    pub fn send_ctrl_remote(&mut self, escpr_cmd: &[u8]) -> Result<Vec<u8>> {
+        // 0x10 = execute remote command (berdasarkan analisis apdadrv.dll ADD4SendAndReceiveCtrlCh)
+        let resp = self.send_ctrl(0x10, escpr_cmd)?;
+        Ok(resp)
+    }
+
     /// Baca payload satu paket channel data.
     pub fn recv_data(&mut self) -> Result<Vec<u8>> {
         let pkt = self.rx()?;
@@ -573,18 +581,28 @@ pub fn run_d4_session(
         if resp.len() < 8 || !d4::status_ok(resp[7]) {
             bail!("open ctrl channel gagal: status={:#04x}", resp.get(7).copied().unwrap_or(0));
         }
+        // ===== Kirim INIT+REMOTE1 via control channel (wajib sebelum perintah remote) =====
+        let mut remote = Vec::new();
+        remote.extend_from_slice(escpr::INIT);
+        remote.extend_from_slice(escpr::ENTER_REMOTE);
+        let frame_remote = d4::data_frame(d4::CHANNEL_CTRL, &remote);
+        s.tx(&frame_remote)?;
+        let _ = s.rx()?; // ACK/credit flow untuk REMOTE1
+
         let frame = frame_for(profile, op);
         if verbose {
             (s.log)(format!(
-                ">> frame ESC/P-R (di dalam D4):\n{}",
+                ">> frame ESC/P-R (via ctrl ch):\n{}",
                 d4::hexdump(&frame)
             ));
         }
-        s.send_data(&frame)?;
-        let resp = s.recv_data().unwrap_or_default();
-        dump_response(s.log, "respons printer (data channel)", &resp);
+        // Kirim perintah remote (II/EI/CL) via CONTROL CHANNEL (0x02), bukan data channel
+        let resp = s.send_ctrl_remote(&frame)?;
+        dump_response(s.log, "respons printer (ctrl ch remote)", &resp);
         s.close();
 
+        // Untuk status: respons bisa berupa data counter atau ACK
+        // Untuk reset/clean: ACK saja sudah cukup
         if op == Op::Status && resp.len() < 8 && attempt < MAX_RETRIES {
             (s.log)(format!(
                 "peringatan: respons status {} byte (butuh ≥8), coba wake ulang...",
