@@ -1,10 +1,10 @@
+use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
-use epson_resetter::d4;
-use epson_resetter::printer::{self, Op, SessionKind};
+use epson_resetter::printer::{self, Op, OpOutcome, RunOpts, SessionKind};
 use epson_resetter::profiles;
 use epson_resetter::transport::{self, TransportKind};
 
@@ -13,7 +13,7 @@ use epson_resetter::transport::{self, TransportKind};
     name = "epson-resetter",
     version,
     about = "Resetter waste ink pad & perawatan printer Epson L-series untuk GNU/Linux",
-    after_help = "Contoh:\n  epson-resetter list\n  epson-resetter --model l3110 status\n  epson-resetter --model l3110 reset\n  epson-resetter --model l3110 reset --dry-run\n\nAkses USB biasanya butuh root atau udev rule: SUBSYSTEM==\"usb\", ATTRS{idVendor}==\"04b8\", MODE=\"0660\", GROUP=\"lp\"\nGUI tersedia pada binary terpisah: epson-resetter-gui"
+    after_help = "Contoh:\n  epson-resetter list\n  epson-resetter --model l3110 status\n  epson-resetter --model l3110 reset --dry-run\n  epson-resetter --model l3110 reset            (tanya konfirmasi dulu)\n  epson-resetter --model l3110 reset --yes      (tanpa konfirmasi, untuk script)\n\nAkses USB biasanya butuh root atau udev rule: SUBSYSTEM==\"usb\", ATTRS{idVendor}==\"04b8\", MODE=\"0660\", GROUP=\"lp\"\nGUI tersedia pada binary terpisah: epson-resetter-gui"
 )]
 struct Cli {
     /// Model printer (id profile: l3110, l1210). Kosongkan untuk auto-match dari product string.
@@ -85,7 +85,11 @@ enum Command {
     /// Baca info printer / waste ink counter.
     Status,
     /// Reset waste ink pad counter.
-    Reset,
+    Reset {
+        /// Lewati konfirmasi interaktif (untuk script/otomasi).
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
     /// Head cleaning.
     Clean,
     /// Nozzle check pattern print.
@@ -124,18 +128,15 @@ fn run() -> Result<()> {
     // dari product string) supaya format yang salah langsung dilaporkan.
     let usb_addr = cli.usb.as_deref().map(parse_usb_addr).transpose()?;
 
-    match cli.command {
+    match &cli.command {
         Command::List => {
             let mut log = |s: String| println!("{s}");
             return printer::list(&mut log);
         }
-        Command::Raw { ref data } => {
+        Command::Raw { data } => {
             let bytes = parse_hex(data)?;
-            let mut t = transport::open_transport(
-                cli.transport.into(),
-                cli.device.as_ref(),
-                usb_addr,
-            )?;
+            let mut t =
+                transport::open_transport(cli.transport.into(), cli.device.as_ref(), usb_addr)?;
             t.write_timeout(&bytes, 5000)?;
             println!("terkirim {} byte.", bytes.len());
             return Ok(());
@@ -144,71 +145,71 @@ fn run() -> Result<()> {
     }
 
     let profile = profiles::select_profile(cli.model.as_deref())?;
-    let op = match cli.command {
-        Command::Status => Op::Status,
-        Command::Reset => Op::Reset,
-        Command::Clean => Op::Clean,
-        Command::NozzleCheck => Op::NozzleCheck,
-        Command::AlignAuto => Op::HeadAlignAuto,
-        Command::AlignManual => Op::HeadAlignManual,
+    let (op, reset_yes) = match &cli.command {
+        Command::Status => (Op::Status, false),
+        Command::Reset { yes } => (Op::Reset, *yes),
+        Command::Clean => (Op::Clean, false),
+        Command::NozzleCheck => (Op::NozzleCheck, false),
+        Command::AlignAuto => (Op::HeadAlignAuto, false),
+        Command::AlignManual => (Op::HeadAlignManual, false),
         _ => unreachable!(),
     };
+    let session = cli.session.map(SessionKind::from).unwrap_or(SessionKind::D4);
+    let opts = RunOpts::default();
 
     println!("Profil    : {}", profile.display);
     println!("Operasi   : {op}");
 
     if cli.dry_run {
-        print_dry_run(profile, op);
+        for line in printer::dry_run_lines(profile, op, opts, session) {
+            println!("{line}");
+        }
         return Ok(());
     }
 
-    let mut t = transport::open_transport(
-        cli.transport.into(),
-        cli.device.as_ref(),
-        usb_addr,
-    )?;
+    // Reset mengubah EEPROM — konfirmasi interaktif kecuali --yes.
+    if op == Op::Reset && !reset_yes {
+        confirm_reset(profile)?;
+    }
+
+    let mut t = transport::open_transport(cli.transport.into(), cli.device.as_ref(), usb_addr)?;
     println!("Transport : {}", t.name());
     let mut log = |s: String| println!("{s}");
-    match cli
-        .session
-        .map(SessionKind::from)
-        .unwrap_or(SessionKind::D4)
-    {
+    let outcome = match session {
         SessionKind::D4 => {
-            printer::run_d4_session(t.as_mut(), profile, op, cli.verbose, &mut log)?;
+            printer::run_d4_session(t.as_mut(), profile, op, opts, cli.verbose, &mut log)?
         }
         SessionKind::Raw => {
-            printer::run_raw_session(t.as_mut(), profile, op, cli.verbose, &mut log)?;
+            printer::run_raw_session(t.as_mut(), profile, op, opts, cli.verbose, &mut log)?
+        }
+    };
+    match outcome {
+        OpOutcome::Status(st) => {
+            println!("{}", st.format_human());
+        }
+        OpOutcome::Done { summary, .. } => {
+            println!("{summary}");
         }
     }
     Ok(())
 }
 
-fn print_dry_run(profile: &profiles::ModelProfile, op: Op) {
-    let frame = match op {
-        Op::Status => profile.status_cmd.frame(),
-        Op::Reset => profile.reset_cmd.frame(),
-        Op::Clean => profile.clean_cmd.frame(),
-        Op::NozzleCheck => epson_resetter::escpr::NOZZLE_CHECK.to_vec(),
-        Op::HeadAlignAuto => epson_resetter::escpr::head_alignment_auto(),
-        Op::HeadAlignManual => epson_resetter::escpr::head_alignment_manual(),
-    };
-    println!("Transport : (dry-run — tidak ada data terkirim)");
-    println!(
-        "Paket negosiasi D4 ({} byte):",
-        d4::NEGOTIATION_PACKET.len()
+/// Minta konfirmasi reset pada stdin (dibatalkan bila bukan `y`/`ya`/`yes`).
+fn confirm_reset(profile: &profiles::ModelProfile) -> Result<()> {
+    eprintln!("PERINGATAN: reset menulis EEPROM counter pada {}.", profile.display);
+    eprintln!(
+        "Hanya lakukan bila printer milik sendiri DAN wadah tinta limbah \
+         (waste ink pad) sudah benar-benar dibersihkan/diganti."
     );
-    print!("{}", d4::hexdump(&d4::NEGOTIATION_PACKET));
-    println!("Paket sesi D4 ({} byte):", d4::SESSION_CTRL_PACKET.len());
-    print!("{}", d4::hexdump(&d4::SESSION_CTRL_PACKET));
-    println!("Paket tutup channel ctrl:");
-    print!(
-        "{}",
-        d4::hexdump(&d4::close_channel_packet(d4::CHANNEL_CTRL))
-    );
-    println!("Frame ESC/P-R:");
-    print!("{}", d4::hexdump(&frame));
-    println!("Urutan: ESC @ → ESC ( R \"REMOTE1\" → frame di atas → ESC @");
+    eprint!("Ketik \"y\" untuk melanjutkan: ");
+    io::stderr().flush().ok();
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line)?;
+    let answer = line.trim().to_ascii_lowercase();
+    if answer == "y" || answer == "ya" || answer == "yes" {
+        return Ok(());
+    }
+    bail!("dibatalkan oleh pengguna (jawaban: {:?})", line.trim());
 }
 
 fn parse_hex(s: &str) -> Result<Vec<u8>> {
@@ -286,7 +287,10 @@ mod tests {
 
     #[test]
     fn parse_hex_valid_mixed_case_spaces() {
-        assert_eq!(parse_hex("De aD Be eF").unwrap(), vec![0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(
+            parse_hex("De aD Be eF").unwrap(),
+            vec![0xde, 0xad, 0xbe, 0xef]
+        );
     }
 
     #[test]
@@ -310,41 +314,17 @@ mod tests {
         );
     }
 
-    // ── print_dry_run (CLI version uses println!, capture via reassembly) ───
+    // ── dry_run_lines ────────────────────────────────────────────────────────
 
-    // CLI print_dry_run writes to stdout directly — we verify structure
-    // indirectly through the integration tests in tests/cli.rs. Here we just
-    // verify the frame selection logic matches each op.
-
-    #[test]
-    fn dry_run_frame_selection_matches_profile_cmd() {
-        let profile = profiles::select_profile(Some("l3110")).unwrap();
-        for (op, expected) in [
-            (Op::Status, profile.status_cmd.frame()),
-            (Op::Reset, profile.reset_cmd.frame()),
-            (Op::Clean, profile.clean_cmd.frame()),
-            (Op::NozzleCheck, epson_resetter::escpr::NOZZLE_CHECK.to_vec()),
-            (Op::HeadAlignAuto, epson_resetter::escpr::head_alignment_auto()),
-            (Op::HeadAlignManual, epson_resetter::escpr::head_alignment_manual()),
-        ] {
-            // Replicate the match from print_dry_run
-            let frame = match op {
-                Op::Status => profile.status_cmd.frame(),
-                Op::Reset => profile.reset_cmd.frame(),
-                Op::Clean => profile.clean_cmd.frame(),
-                Op::NozzleCheck => epson_resetter::escpr::NOZZLE_CHECK.to_vec(),
-                Op::HeadAlignAuto => epson_resetter::escpr::head_alignment_auto(),
-                Op::HeadAlignManual => epson_resetter::escpr::head_alignment_manual(),
-            };
-            assert_eq!(frame, expected, "op={op:?}");
-        }
-    }
+    // Cetak keluaran dry-run dilakukan oleh printer::dry_run_lines (dipakai
+    // CLI & GUI); test di sini memastikan setiap op menghasilkan paket yang
+    // benar untuk kedua profil.
 
     #[test]
-    fn dry_run_frame_cross_profile() {
+    fn dry_run_lines_covers_all_ops_d4() {
+        let opts = RunOpts::default();
         for model_id in &["l3110", "l1210"] {
             let profile = profiles::select_profile(Some(model_id)).unwrap();
-            // Each op produces a non-empty frame
             for op in [
                 Op::Status,
                 Op::Reset,
@@ -353,18 +333,88 @@ mod tests {
                 Op::HeadAlignAuto,
                 Op::HeadAlignManual,
             ] {
-                let frame = match op {
-                    Op::Status => profile.status_cmd.frame(),
-                    Op::Reset => profile.reset_cmd.frame(),
-                    Op::Clean => profile.clean_cmd.frame(),
-                    Op::NozzleCheck => epson_resetter::escpr::NOZZLE_CHECK.to_vec(),
-                    Op::HeadAlignAuto => epson_resetter::escpr::head_alignment_auto(),
-                    Op::HeadAlignManual => epson_resetter::escpr::head_alignment_manual(),
-                };
-                assert!(!frame.is_empty(), "model={model_id} op={op:?} frame empty");
-                // hexdump produces output
-                let hex = d4::hexdump(&frame);
-                assert!(!hex.is_empty(), "model={model_id} op={op:?} hexdump empty");
+                let lines = printer::dry_run_lines(profile, op, opts, SessionKind::D4);
+                let joined = lines.join("\n");
+                assert!(!joined.is_empty(), "model={model_id} op={op:?} kosong");
+                assert!(
+                    joined.contains("tidak ada data terkirim"),
+                    "model={model_id} op={op:?} tanpa banner dry-run:\n{joined}"
+                );
+                if matches!(op, Op::Status | Op::Reset | Op::Clean) {
+                    assert!(
+                        joined.contains("Frame data EPSON-CTRL"),
+                        "model={model_id} op={op:?} tanpa frame ctrl:\n{joined}"
+                    );
+                } else {
+                    assert!(
+                        joined.contains("Frame ESC/P-R"),
+                        "model={model_id} op={op:?} tanpa frame ESC/P-R:\n{joined}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dry_run_reset_lists_eeprom_writes() {
+        let profile = profiles::select_profile(Some("l3110")).unwrap();
+        let joined =
+            printer::dry_run_lines(profile, Op::Reset, RunOpts::default(), SessionKind::D4)
+                .join("\n");
+        assert!(
+            joined.contains("paket tulis EEPROM"),
+            "reset dry-run harus menyebut paket tulis EEPROM:\n{joined}"
+        );
+        assert!(
+            joined.contains("baca-balik"),
+            "reset dry-run harus menyebut verifikasi baca-balik:\n{joined}"
+        );
+    }
+
+    #[test]
+    fn dry_run_raw_session_status_skips_eeprom() {
+        let profile = profiles::select_profile(Some("l3110")).unwrap();
+        let joined =
+            printer::dry_run_lines(profile, Op::Status, RunOpts::default(), SessionKind::Raw)
+                .join("\n");
+        assert!(
+            joined.contains("@BDC ST2"),
+            "sesi raw harus menyebut stream ST2:\n{joined}"
+        );
+        assert!(
+            !joined.contains("Frame data EPSON-CTRL"),
+            "sesi raw tidak boleh menampilkan frame D4:\n{joined}"
+        );
+    }
+
+    #[test]
+    fn dry_run_l1210_reset_mentions_commit_flag() {
+        let profile = profiles::select_profile(Some("l1210")).unwrap();
+        let joined =
+            printer::dry_run_lines(profile, Op::Reset, RunOpts::default(), SessionKind::D4)
+                .join("\n");
+        assert!(
+            joined.contains("commit flag"),
+            "reset L1210 harus menyebut commit flag close-op:\n{joined}"
+        );
+    }
+
+    #[test]
+    fn dry_run_frame_cross_profile() {
+        for model_id in &["l3110", "l1210"] {
+            let profile = profiles::select_profile(Some(model_id)).unwrap();
+            for op in [
+                Op::Status,
+                Op::Reset,
+                Op::Clean,
+                Op::NozzleCheck,
+                Op::HeadAlignAuto,
+                Op::HeadAlignManual,
+            ] {
+                let joined =
+                    printer::dry_run_lines(profile, op, RunOpts::default(), SessionKind::D4)
+                        .join("\n");
+                assert!(!joined.is_empty(), "model={model_id} op={op:?} kosong");
             }
         }
     }

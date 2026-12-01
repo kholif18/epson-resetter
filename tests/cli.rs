@@ -79,8 +79,8 @@ fn dry_run_status_prints_d4_packets_without_usb() {
         "harus mencetak paket sesi D4:\n{stdout}"
     );
     assert!(
-        stdout.contains("Frame ESC/P-R"),
-        "harus mencetak frame ESC/P-R:\n{stdout}"
+        stdout.contains("Frame data EPSON-CTRL"),
+        "harus mencetak frame data EPSON-CTRL (query 'st' + baca EEPROM):\n{stdout}"
     );
 }
 
@@ -89,18 +89,20 @@ fn dry_run_reset_uses_reset_frame() {
     let (code, stdout, stderr) = run(&["--model", "l3110", "reset", "--dry-run"]);
     assert_eq!(code, Some(0), "dry-run reset harus sukses; stderr={stderr}");
     assert!(
-        stdout.to_lowercase().contains("operasi   : reset")
-            || stdout.to_lowercase().contains("reset"),
+        stdout.to_lowercase().contains("operasi   : reset"),
         "harus menyebut operasi reset:\n{stdout}"
     );
     assert!(
-        stdout.contains("Frame ESC/P-R"),
-        "harus mencetak frame ESC/P-R untuk reset:\n{stdout}"
+        stdout.contains("Frame data EPSON-CTRL"),
+        "harus mencetak frame data EPSON-CTRL untuk reset:\n{stdout}"
     );
-    // Reset payload mengandung perintah remote EI (lihat src/profiles).
     assert!(
-        stdout.to_uppercase().contains("EI") || stdout.contains("frame"),
-        "frame reset harus tercetak (hexdump EI):\n{stdout}"
+        stdout.contains("paket tulis EEPROM"),
+        "harus menyebut paket tulis EEPROM:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("baca-balik"),
+        "harus menyebut verifikasi baca-balik:\n{stdout}"
     );
 }
 
@@ -109,8 +111,12 @@ fn dry_run_clean_succeeds() {
     let (code, stdout, stderr) = run(&["--model", "l3110", "clean", "--dry-run"]);
     assert_eq!(code, Some(0), "dry-run clean harus sukses; stderr={stderr}");
     assert!(
-        stdout.contains("Urutan: ESC @"),
+        stdout.contains("Urutan per pesan"),
         "harus mencetak urutan sesi D4:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("cleaning factory"),
+        "harus menyebut paket cleaning factory:\n{stdout}"
     );
 }
 
@@ -157,20 +163,61 @@ fn empty_hex_data_is_rejected() {
 
 // ── Mode --session raw --dry-run (tanpa hardware) ────────────────
 #[test]
-fn session_raw_dry_run_shows_escpr_frame() {
-    let (code, stdout, stderr) = run(&["--session", "raw", "--model", "l3110", "status", "--dry-run", "-v"]);
+fn session_raw_dry_run_shows_st2_stream() {
+    let (code, stdout, stderr) = run(&[
+        "--session",
+        "raw",
+        "--model",
+        "l3110",
+        "status",
+        "--dry-run",
+        "-v",
+    ]);
     assert_eq!(code, Some(0), "dry-run sesi raw harus sukses\n{stderr}");
     assert!(
-        stdout.contains("Urutan: ESC @"),
-        "urutan sekuens ESC/P-R tidak dicetak:\n{stdout}"
+        stdout.contains("Urutan: EJL enter"),
+        "urutan sesi raw tidak dicetak:\n{stdout}"
     );
     assert!(
-        stdout.contains("Frame ESC/P-R:"),
-        "hexdump frame ESC/P-R tidak dicetak:\n{stdout}"
+        stdout.contains("@BDC ST2"),
+        "harus menyebut stream @BDC ST2:\n{stdout}"
     );
     assert!(
         stdout.contains("tidak ada data terkirim"),
         "penanda dry-run tidak dicetak:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("Frame data EPSON-CTRL"),
+        "sesi raw tidak boleh menampilkan frame D4:\n{stdout}"
+    );
+}
+
+#[test]
+fn session_raw_dry_run_reset_warns_unsupported() {
+    let (code, stdout, stderr) = run(&[
+        "--session",
+        "raw",
+        "--model",
+        "l3110",
+        "reset",
+        "--dry-run",
+    ]);
+    assert_eq!(code, Some(0), "dry-run sesi raw reset harus sukses\n{stderr}");
+    assert!(
+        stdout.contains("hanya didukung sesi D4"),
+        "harus memperingatkan reset butuh sesi D4:\n{stdout}"
+    );
+}
+
+#[test]
+fn reset_without_yes_is_prompted_and_cancelled_on_eof() {
+    // Tanpa --yes dan stdin tertutup (EOF) → konfirmasi dibatalkan, exit ≠ 0,
+    // dan transport TIDAK dibuka (prompt sebelum open_transport).
+    let (code, _, stderr) = run(&["--model", "l3110", "reset"]);
+    assert_ne!(code, Some(0), "reset tanpa konfirmasi harus dibatalkan");
+    assert!(
+        stderr.contains("PERINGATAN") && stderr.contains("dibatalkan"),
+        "harus ada pesan PERINGATAN + pembatalan:\n{stderr}"
     );
 }
 

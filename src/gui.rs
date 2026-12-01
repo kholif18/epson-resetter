@@ -6,7 +6,8 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 
 use eframe::egui;
 
-use epson_resetter::printer::{self, Op, SessionKind};
+use epson_resetter::ctrl;
+use epson_resetter::printer::{self, Op, OpOutcome, RunOpts, SessionKind};
 use epson_resetter::profiles;
 use epson_resetter::transport::{self, TransportKind};
 
@@ -198,63 +199,49 @@ impl App {
         let session = self.session;
         let verbose = self.verbose;
         let dry_run = self.dry_run;
+        let opts = RunOpts {
+            reset_main: self.main_sel,
+            reset_platen: self.platen_sel,
+        };
 
         self.spawn(move |tx| {
             let _ = tx.send(GuiMsg::Log(format!("=== {op} ===")));
-            let run = || -> anyhow::Result<Option<printer::PrinterStatus>> {
+            let run = || -> anyhow::Result<OpOutcome> {
                 let profile = profiles::select_profile(model.as_deref())?;
                 let _ = tx.send(GuiMsg::Log(format!("Profil    : {}", profile.display)));
                 if dry_run {
-                    print_dry_run(
-                        &mut |s| {
-                            let _ = tx.send(GuiMsg::Log(s));
-                        },
-                        profile,
-                        op,
-                    );
-                    return Ok(None);
+                    for line in printer::dry_run_lines(profile, op, opts, session) {
+                        let _ = tx.send(GuiMsg::Log(line));
+                    }
+                    return Ok(OpOutcome::Done {
+                        summary: format!("{op} selesai (dry-run)."),
+                        raw: Vec::new(),
+                    });
                 }
                 let mut t = transport::open_transport(tkind, device.as_ref(), usb)?;
                 let _ = tx.send(GuiMsg::Log(format!("Transport : {}", t.name())));
                 let mut logger = |s: String| {
                     let _ = tx.send(GuiMsg::Log(s));
                 };
-                let resp = match session {
+                match session {
                     SessionKind::D4 => {
-                        printer::run_d4_session(t.as_mut(), profile, op, verbose, &mut logger)?
+                        printer::run_d4_session(t.as_mut(), profile, op, opts, verbose, &mut logger)
                     }
                     SessionKind::Raw => {
-                        printer::run_raw_session(t.as_mut(), profile, op, verbose, &mut logger)?
+                        printer::run_raw_session(t.as_mut(), profile, op, opts, verbose, &mut logger)
                     }
-                };
-                if op == Op::Status {
-                    if resp.len() >= 8 {
-                        return Ok(Some(printer::PrinterStatus::parse(&resp)));
-                    }
-                    if resp.is_empty() {
-                        anyhow::bail!(
-                            "respons status kosong — printer mungkin sedang sleep; \
-                             bangunkan printer (tekan tombol / buka tutup scanner) lalu coba lagi"
-                        );
-                    }
-                    let _ = tx.send(GuiMsg::Log(format!(
-                        "Catatan: respons {} byte terlalu pendek untuk diparse jadi counter.",
-                        resp.len()
-                    )));
                 }
-                Ok(None)
             };
             match run() {
-                Ok(Some(st)) => {
+                Ok(OpOutcome::Status(st)) => {
                     let _ = tx.send(GuiMsg::Status(st));
                 }
-                Ok(None) => {
-                    if dry_run {
-                        let _ = tx.send(GuiMsg::Ok(format!("{op} selesai (dry-run).")));
-                    } else if op == Op::Reset {
+                Ok(OpOutcome::Done { summary, .. }) => {
+                    if op == Op::Reset && !dry_run {
+                        let _ = tx.send(GuiMsg::Log(summary));
                         let _ = tx.send(GuiMsg::ResetDone);
                     } else {
-                        let _ = tx.send(GuiMsg::Ok(format!("{op} selesai tanpa error.")));
+                        let _ = tx.send(GuiMsg::Ok(summary));
                     }
                 }
                 Err(e) => {
@@ -340,6 +327,8 @@ impl App {
         let platen_v = self.status_info.as_ref().and_then(|s| s.platen_pad);
         let main_pct = self.status_info.as_ref().and_then(|s| s.main_pct());
         let platen_pct = self.status_info.as_ref().and_then(|s| s.platen_pct());
+        // Max counter: dari hasil baca terakhir bila ada, else dari profil terpilih.
+        let (main_max, platen_max) = self.pad_maxes();
         let busy = self.busy;
         let mut do_check = false;
         let mut do_reset = false;
@@ -370,7 +359,7 @@ impl App {
                         &mut self.main_sel,
                         "Main pad counter",
                         main_v,
-                        printer::MAIN_PAD_MAX,
+                        main_max,
                     );
                     pad_pct_row(ui, main_v, main_pct);
                     pad_value_row(
@@ -378,7 +367,7 @@ impl App {
                         &mut self.platen_sel,
                         "Platen pad counter",
                         platen_v,
-                        printer::PLATEN_PAD_MAX,
+                        platen_max,
                     );
                     pad_pct_row(ui, platen_v, platen_pct);
                 });
@@ -412,7 +401,8 @@ impl App {
                     if ui
                         .add_enabled(!busy && any_sel, egui::Button::new("Reset…"))
                         .on_hover_text(
-                            "Perintah EI — hanya setelah wadah tinta limbah dibersihkan",
+                            "Tulis ulang counter EEPROM factory — hanya setelah wadah \
+                             tinta limbah dibersihkan",
                         )
                         .clicked()
                     {
@@ -422,13 +412,6 @@ impl App {
                 if !any_sel {
                     ui.label(
                         egui::RichText::new("Pilih minimal satu counter untuk direset.").weak(),
-                    );
-                } else if self.main_sel != self.platen_sel {
-                    ui.label(
-                        egui::RichText::new(
-                            "Catatan: protokol EI saat ini mereset kedua counter.",
-                        )
-                        .weak(),
                     );
                 }
             } else {
@@ -468,8 +451,7 @@ impl App {
                  yang sudah dibersihkan."
                     .into(),
             );
-            self.status_line =
-                "Konfirmasi: tekan «Reset…» lalu «YA, RESET» pada kartu.".into();
+            self.status_line = "Konfirmasi: tekan «Reset…» lalu «YA, RESET» pada kartu.".into();
         } else if do_confirm {
             self.confirm_reset = false;
             self.run_op(Op::Reset);
@@ -478,16 +460,44 @@ impl App {
         }
     }
 
-    /// Info tambahan (page/maintenance) di bawah grid — tampil lemah bila ada.
+    /// Max counter (main, platen): dari status terakhir bila sudah terbaca,
+    /// kalau belum — dari profil model terpilih (auto = profil pertama).
+    fn pad_maxes(&self) -> (u16, u16) {
+        if let Some(st) = &self.status_info {
+            if st.main_max > 0 || st.platen_max > 0 {
+                return (st.main_max, st.platen_max);
+            }
+        }
+        let p = if self.model_idx > 0 {
+            &profiles::profiles()[self.model_idx - 1]
+        } else {
+            &profiles::profiles()[0]
+        };
+        (
+            p.counters.first().map(|c| c.max).unwrap_or(0),
+            p.counters.get(1).map(|c| c.max).unwrap_or(0),
+        )
+    }
+
+    /// Info tambahan di bawah grid: keadaan/error/serial dari `@BDC ST2`.
     fn show_pad_extra(&self, ui: &mut egui::Ui) {
         if let Some(st) = &self.status_info {
-            if let Some(n) = st.total_prints {
+            if let Some(state) = st.state {
                 ui.label(
-                    egui::RichText::new(format!("Page counter : {n} halaman (estimasi)")).weak(),
+                    egui::RichText::new(format!("Status: {}", ctrl::state_name(state))).weak(),
                 );
             }
-            if let Some(n) = st.maintenance_counter {
-                ui.label(egui::RichText::new(format!("Maintenance counter : {n}")).weak());
+            if let Some(err) = st.error.filter(|&e| e != 0) {
+                ui.label(
+                    egui::RichText::new(format!("Error: {}", ctrl::error_name(err)))
+                        .color(egui::Color32::from_rgb(0xff, 0x6b, 0x6b)),
+                );
+            }
+            if let Some(serial) = &st.serial {
+                ui.label(egui::RichText::new(format!("Serial: {serial}")).weak());
+            }
+            if let Some(id) = &st.device_id {
+                ui.label(egui::RichText::new(format!("Device ID: {id}")).weak());
             }
         }
     }
@@ -557,13 +567,7 @@ fn banner_colors(status: &str) -> (egui::Color32, egui::Color32) {
 }
 
 /// Baris nilai: checkbox · nama · kotak nilai · "point" · "Max : N point".
-fn pad_value_row(
-    ui: &mut egui::Ui,
-    sel: &mut bool,
-    name: &str,
-    val: Option<u16>,
-    max: u16,
-) {
+fn pad_value_row(ui: &mut egui::Ui, sel: &mut bool, name: &str, val: Option<u16>, max: u16) {
     ui.checkbox(sel, "");
     ui.label(egui::RichText::new(name).strong());
     let txt = value_text(val);
@@ -610,34 +614,6 @@ fn pad_pct_row(ui: &mut egui::Ui, val: Option<u16>, pct: Option<f32>) {
     ui.end_row();
 }
 
-fn print_dry_run(log: &mut dyn FnMut(String), profile: &profiles::ModelProfile, op: Op) {
-    let frame = match op {
-        Op::Status => profile.status_cmd.frame(),
-        Op::Reset => profile.reset_cmd.frame(),
-        Op::Clean => profile.clean_cmd.frame(),
-        Op::NozzleCheck => epson_resetter::escpr::NOZZLE_CHECK.to_vec(),
-        Op::HeadAlignAuto => epson_resetter::escpr::head_alignment_auto(),
-        Op::HeadAlignManual => epson_resetter::escpr::head_alignment_manual(),
-    };
-    log(format!(
-        "Transport : (dry-run — tidak ada data terkirim)\nPaket negosiasi D4 ({} byte):\n{}",
-        epson_resetter::d4::NEGOTIATION_PACKET.len(),
-        epson_resetter::d4::hexdump(&epson_resetter::d4::NEGOTIATION_PACKET)
-    ));
-    log(format!(
-        "Paket sesi D4:\n{}Paket tutup channel ctrl:\n{}",
-        epson_resetter::d4::hexdump(&epson_resetter::d4::SESSION_CTRL_PACKET),
-        epson_resetter::d4::hexdump(&epson_resetter::d4::close_channel_packet(
-            epson_resetter::d4::CHANNEL_CTRL
-        ))
-    ));
-    log(format!(
-        "Frame ESC/P-R:\n{}",
-        epson_resetter::d4::hexdump(&frame)
-    ));
-    log("Urutan: ESC @ → ESC ( R \"REMOTE1\" → frame di atas → ESC @".into());
-}
-
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Drain pesan dari thread kerja.
@@ -668,10 +644,8 @@ impl eframe::App for App {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        egui::RichText::new(
-                            "D4 transport hasil RE apdadrv.dll · payload ESC/P-R",
-                        )
-                        .weak(),
+                        egui::RichText::new("D4 transport hasil RE apdadrv.dll · payload ESC/P-R")
+                            .weak(),
                     );
                 });
             });
@@ -700,7 +674,7 @@ impl eframe::App for App {
 
                 if ui
                     .add_enabled(!self.busy, egui::Button::new("2. Cek Status Counter"))
-                    .on_hover_text("Baca waste ink pad counter (perintah II)")
+                    .on_hover_text("Baca waste ink pad counter (query 'st' + EEPROM factory)")
                     .clicked()
                 {
                     self.run_op(Op::Status);
@@ -710,42 +684,45 @@ impl eframe::App for App {
                     .add_enabled(!self.busy, egui::Button::new("Head Cleaning"))
                     .clicked()
                 {
-self.confirm_reset = false;
-                self.run_op(Op::Clean);
-            }
+                    self.confirm_reset = false;
+                    self.run_op(Op::Clean);
+                }
 
-            if ui
-                .add_enabled(!self.busy, egui::Button::new("Nozzle Check"))
-                .on_hover_text("Cetak pola nozzle check (ESC ( p)")
-                .clicked()
-            {
-                self.run_op(Op::NozzleCheck);
-            }
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Nozzle Check"))
+                    .on_hover_text("Cetak pola nozzle check (remote mode NC)")
+                    .clicked()
+                {
+                    self.run_op(Op::NozzleCheck);
+                }
 
-            if ui
-                .add_enabled(!self.busy, egui::Button::new("Head Alignment (Auto)"))
-                .on_hover_text("Perataan kepala cetak otomatis (ESC ( c auto)")
-                .clicked()
-            {
-                self.run_op(Op::HeadAlignAuto);
-            }
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Head Alignment (Auto)"))
+                    .on_hover_text("Perataan kepala cetak otomatis (ESC ( c auto)")
+                    .clicked()
+                {
+                    self.run_op(Op::HeadAlignAuto);
+                }
 
-            if ui
-                .add_enabled(!self.busy, egui::Button::new("Head Alignment (Manual)"))
-                .on_hover_text("Perataan kepala cetak manual - cetak pola & pilih (ESC ( c manual)")
-                .clicked()
-            {
-                self.run_op(Op::HeadAlignManual);
-            }
-
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(4.0);
-
-            if ui
-                .add_enabled(!self.busy, egui::Button::new("3. Reset Waste Ink Counter…"))
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Head Alignment (Manual)"))
                     .on_hover_text(
-                        "Perintah EI — konfirmasi tampil pada kartu di sebelah kanan",
+                        "Perataan kepala cetak manual - cetak pola & pilih (ESC ( c manual)",
+                    )
+                    .clicked()
+                {
+                    self.run_op(Op::HeadAlignManual);
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("3. Reset Waste Ink Counter…"))
+                    .on_hover_text(
+                        "Tulis counter EEPROM factory — konfirmasi tampil pada kartu di sebelah \
+                         kanan",
                     )
                     .clicked()
                 {
@@ -823,9 +800,7 @@ self.confirm_reset = false;
                                         TransportKind::LibUsb => {
                                             "libusb (bulk langsung)".to_string()
                                         }
-                                        TransportKind::UsbLp => {
-                                            "/dev/usb/lpN (usblp)".to_string()
-                                        }
+                                        TransportKind::UsbLp => "/dev/usb/lpN (usblp)".to_string(),
                                     })
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(
@@ -860,12 +835,8 @@ self.confirm_reset = false;
                                 ui.label("Sesi:");
                                 egui::ComboBox::from_id_salt("session")
                                     .selected_text(match self.session {
-                                        SessionKind::D4 => {
-                                            "D4 (framing adjustment)".to_string()
-                                        }
-                                        SessionKind::Raw => {
-                                            "Raw (ESC/P-R langsung)".to_string()
-                                        }
+                                        SessionKind::D4 => "D4 (framing adjustment)".to_string(),
+                                        SessionKind::Raw => "Raw (ESC/P-R langsung)".to_string(),
                                     })
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(
@@ -1048,9 +1019,9 @@ mod tests {
     #[test]
     fn parse_usb_accepts_bus_colon_address() {
         assert_eq!(parse_usb("001:007"), Ok((1u8, 7u8)));
-        assert_eq!(parse_usb("1:7"),     Ok((1u8, 7u8)));
-        assert_eq!(parse_usb("0:0"),     Ok((0u8, 0u8)));
-        assert_eq!(parse_usb("12:34"),   Ok((12u8, 34u8)));
+        assert_eq!(parse_usb("1:7"), Ok((1u8, 7u8)));
+        assert_eq!(parse_usb("0:0"), Ok((0u8, 0u8)));
+        assert_eq!(parse_usb("12:34"), Ok((12u8, 34u8)));
         assert_eq!(parse_usb("255:255"), Ok((255u8, 255u8)));
     }
 
@@ -1084,80 +1055,103 @@ mod tests {
         }
     }
 
-    // ── print_dry_run helpers ────────────────────────────────────────────────
+    // ── dry_run_lines (bersama dengan CLI) ──────────────────────────────────
 
     fn dry_run_logs(profile: &profiles::ModelProfile, op: Op) -> Vec<String> {
-        let mut logs = Vec::new();
-        print_dry_run(&mut |s| logs.push(s), profile, op);
-        logs
+        printer::dry_run_lines(profile, op, RunOpts::default(), SessionKind::D4)
     }
 
     fn joined(logs: &[String]) -> String {
         logs.join("\n")
     }
 
-    // ── print_dry_run: common structure ─────────────────────────────────────
+    // ── dry_run_lines: struktur umum ────────────────────────────────────────
 
     #[test]
-    fn print_dry_run_contains_common_sections_for_all_ops() {
+    fn dry_run_contains_common_sections_for_all_ops() {
         let profile = profiles::select_profile(Some("l3110")).unwrap();
         for op in [Op::Status, Op::Reset, Op::Clean] {
-            let logs = dry_run_logs(profile, op);
-            let text = joined(&logs);
-            assert!(text.contains("Transport : (dry-run — tidak ada data terkirim)"), "op={op:?}");
+            let text = joined(&dry_run_logs(profile, op));
+            assert!(
+                text.contains("Transport : (dry-run — tidak ada data terkirim)"),
+                "op={op:?}"
+            );
             assert!(text.contains("Paket negosiasi D4"), "op={op:?}");
             assert!(text.contains("Paket sesi D4"), "op={op:?}");
             assert!(text.contains("Paket tutup channel ctrl"), "op={op:?}");
-            assert!(text.contains("Frame ESC/P-R:"), "op={op:?}");
-            assert!(
-                text.contains("Urutan: ESC @ \u{2192} ESC ( R \"REMOTE1\" \u{2192} frame di atas \u{2192} ESC @"),
-                "op={op:?}"
-            );
+            assert!(text.contains("Frame data EPSON-CTRL"), "op={op:?}");
+            assert!(text.contains("Urutan per pesan"), "op={op:?}");
         }
     }
 
     #[test]
-    fn print_dry_run_emits_exactly_four_log_calls() {
+    fn dry_run_lines_count_is_stable() {
         let profile = profiles::select_profile(Some("l3110")).unwrap();
         for op in [Op::Status, Op::Reset, Op::Clean] {
             let logs = dry_run_logs(profile, op);
-            assert_eq!(logs.len(), 4, "op={op:?} expected 4 log calls, got {}", logs.len());
+            assert_eq!(
+                logs.len(),
+                7,
+                "op={op:?} expected 7 baris, got {}",
+                logs.len()
+            );
         }
+        // Operasi cetak: banner + frame + urutan + catatan Exit.
+        let logs = dry_run_logs(profile, Op::NozzleCheck);
+        assert_eq!(logs.len(), 4, "nozzle check expected 4 baris");
+        assert!(joined(&logs).contains("Frame ESC/P-R"));
+        assert!(joined(&logs).contains("Exit (0x08)"));
     }
 
-    // ── print_dry_run: op-specific frame ────────────────────────────────────
+    // ── dry_run_lines: frame per op ─────────────────────────────────────────
 
     #[test]
-    fn print_dry_run_status_contains_status_frame() {
+    fn dry_run_status_contains_status_and_read_frames() {
         let profile = profiles::select_profile(Some("l3110")).unwrap();
-        let logs = dry_run_logs(profile, Op::Status);
-        let text = joined(&logs);
-        let expected = epson_resetter::d4::hexdump(&profile.status_cmd.frame());
-        assert!(text.contains(&expected), "status frame not found in dry-run output");
+        let text = joined(&dry_run_logs(profile, Op::Status));
+        let st = epson_resetter::d4::hexdump(&epson_resetter::ctrl::status_query());
+        assert!(
+            text.contains(&st),
+            "status query 'st' tidak ada di dry-run"
+        );
+        let first = profile.read_addresses()[0];
+        let rd = epson_resetter::d4::hexdump(&epson_resetter::ctrl::eeprom_read(
+            profile.rkey,
+            u16::from(first),
+        ));
+        assert!(text.contains(&rd), "frame baca EEPROM tidak ada");
     }
 
     #[test]
-    fn print_dry_run_reset_contains_reset_frame() {
+    fn dry_run_reset_contains_write_frames() {
         let profile = profiles::select_profile(Some("l3110")).unwrap();
-        let logs = dry_run_logs(profile, Op::Reset);
-        let text = joined(&logs);
-        let expected = epson_resetter::d4::hexdump(&profile.reset_cmd.frame());
-        assert!(text.contains(&expected), "reset frame not found in dry-run output");
+        let text = joined(&dry_run_logs(profile, Op::Reset));
+        assert!(text.contains("paket tulis EEPROM"));
+        let (addr, val) = profile.reset_writes(true, true)[0];
+        let wr = epson_resetter::d4::hexdump(&epson_resetter::ctrl::eeprom_write(
+            profile.rkey,
+            u16::from(addr),
+            val,
+            profile.wkey,
+        ));
+        assert!(text.contains(&wr), "frame tulis EEPROM tidak ada");
     }
 
     #[test]
-    fn print_dry_run_clean_contains_clean_frame() {
+    fn dry_run_clean_contains_clean_frame() {
         let profile = profiles::select_profile(Some("l3110")).unwrap();
-        let logs = dry_run_logs(profile, Op::Clean);
-        let text = joined(&logs);
-        let expected = epson_resetter::d4::hexdump(&profile.clean_cmd.frame());
-        assert!(text.contains(&expected), "clean frame not found in dry-run output");
+        let text = joined(&dry_run_logs(profile, Op::Clean));
+        let cf = epson_resetter::d4::hexdump(&epson_resetter::ctrl::clean(
+            profile.rkey,
+            profile.clean_normal,
+        ));
+        assert!(text.contains(&cf), "frame cleaning factory tidak ada");
     }
 
-    // ── print_dry_run: cross-profile ─────────────────────────────────────────
+    // ── dry_run_lines: silang profil ────────────────────────────────────────
 
     #[test]
-    fn print_dry_run_cross_profile_frame_matches() {
+    fn dry_run_cross_profile_frame_matches() {
         for model_id in &["l3110", "l1210"] {
             let profile = profiles::select_profile(Some(model_id)).unwrap();
             for op in [
@@ -1168,20 +1162,11 @@ mod tests {
                 Op::HeadAlignAuto,
                 Op::HeadAlignManual,
             ] {
-                let logs = dry_run_logs(profile, op);
-                let text = joined(&logs);
-                let frame = match op {
-                    Op::Status => profile.status_cmd.frame(),
-                    Op::Reset => profile.reset_cmd.frame(),
-                    Op::Clean => profile.clean_cmd.frame(),
-                    Op::NozzleCheck => epson_resetter::escpr::NOZZLE_CHECK.to_vec(),
-                    Op::HeadAlignAuto => epson_resetter::escpr::head_alignment_auto(),
-                    Op::HeadAlignManual => epson_resetter::escpr::head_alignment_manual(),
-                };
-                let expected = epson_resetter::d4::hexdump(&frame);
+                let text = joined(&dry_run_logs(profile, op));
+                assert!(!text.is_empty(), "model={model_id} op={op:?} kosong");
                 assert!(
-                    text.contains(&expected),
-                    "model={model_id} op={op:?}: frame hexdump not in dry-run output"
+                    text.contains("tidak ada data terkirim"),
+                    "model={model_id} op={op:?} tanpa banner"
                 );
             }
         }
@@ -1255,27 +1240,54 @@ mod tests {
 
     // ── pesan status: panel human-readable + status bar ─────────────────────
 
+    /// Peta EEPROM contoh (hasil baca live L3110): main 1394/6346, platen 0.
+    fn sample_eeprom() -> std::collections::BTreeMap<u8, u8> {
+        let mut m = std::collections::BTreeMap::new();
+        m.insert(0x2f, 0x00u8);
+        m.insert(0x30, 72u8); // LE16 = 0x0548 = 1352
+        m.insert(0x31, 5u8);
+        m.insert(0x32, 0x00u8);
+        m.insert(0x33, 0x00u8);
+        m
+    }
+
     #[test]
     fn apply_msg_status_sets_panel_and_status_line() {
         let mut app = App::new();
-        let st = printer::PrinterStatus::parse(&[
-            0x51, 0x40, // main = 20800 (100%)
-            0x00, 0x64, // platen = 100
-            0x00, 0x00, 0x01, 0xF4, // prints = 500
-        ]);
+        let profile = profiles::select_profile(Some("l3110")).unwrap();
+        let st = printer::PrinterStatus::from_eeprom(profile, &sample_eeprom());
+        assert_eq!(st.main_pad, Some(1352));
+        assert_eq!(st.main_max, 6346);
+        assert_eq!(st.platen_pad, Some(0));
         app.apply_msg(GuiMsg::Status(st));
         let info = app.status_info.as_ref().expect("status_info harus terisi");
-        assert_eq!(info.main_pad, Some(20800));
+        assert_eq!(info.main_pad, Some(1352));
         assert!(app.status_line.starts_with('✓'));
         assert!(app.status_line.contains("Main pad"));
-        assert!(app.status_line.contains("Penuh"));
         assert!(app.status_line.contains("Aman"));
+    }
+
+    #[test]
+    fn apply_msg_status_full_pad_reports_penuh() {
+        let mut app = App::new();
+        let profile = profiles::select_profile(Some("l3110")).unwrap();
+        // 0x18FF = 6399 ≥ max 6346 → penuh.
+        let mut m = sample_eeprom();
+        m.insert(0x30, 0xff);
+        m.insert(0x31, 0x18);
+        let st = printer::PrinterStatus::from_eeprom(profile, &m);
+        app.apply_msg(GuiMsg::Status(st));
+        assert!(app.status_line.contains("Penuh"), "got: {}", app.status_line);
     }
 
     #[test]
     fn apply_msg_reset_done_clears_status_panel() {
         let mut app = App::new();
-        app.status_info = Some(printer::PrinterStatus::parse(&[0x51, 0x40, 0, 0, 0, 0, 0, 0]));
+        let profile = profiles::select_profile(Some("l3110")).unwrap();
+        app.status_info = Some(printer::PrinterStatus::from_eeprom(
+            profile,
+            &sample_eeprom(),
+        ));
         app.status_line = "✓ lama".into();
         app.apply_msg(GuiMsg::ResetDone);
         assert!(app.status_info.is_none());
@@ -1289,7 +1301,10 @@ mod tests {
         app.main_sel = false;
         app.platen_sel = false;
         app.apply_msg(GuiMsg::ResetDone);
-        assert!(!app.confirm_reset, "konfirmasi harus tertutup setelah reset");
+        assert!(
+            !app.confirm_reset,
+            "konfirmasi harus tertutup setelah reset"
+        );
         assert!(app.main_sel && app.platen_sel, "seleksi kembali ke awal");
     }
 
@@ -1319,7 +1334,10 @@ mod tests {
     #[test]
     fn selection_defaults_to_both_pads() {
         let app = App::new();
-        assert!(app.main_sel && app.platen_sel, "default: kedua counter terpilih");
+        assert!(
+            app.main_sel && app.platen_sel,
+            "default: kedua counter terpilih"
+        );
     }
 
     #[test]
